@@ -10,7 +10,7 @@ Platform engineers can use the deployment and recovery procedures to operate a c
 | Bring a filesystem online | [Format and start](#start-a-filesystem) · [Multiple owners](#deploy-multiple-nms) · [Directory width](#choose-a-directory-width) |
 | Run an existing application | [Linux mount](#mount-neofs-on-linux) · [Application compatibility](#application-compatibility) · [Java](#use-the-java-sdk) · [HDFS](#use-the-hdfs-adapter) |
 | Publish and consume data | [Visibility](#page-cache-and-visibility) · [Training datasets](#training-datasets-and-checkpoints) · [Writer recovery](#recover-a-writer) |
-| Measure performance | [Run neofs_fio](#compare-native-and-mounted-io) · [Interpret the measurements](#performance-measurements) · [Metadata benchmarks](#check-metadata-commits-with-nm_bench) |
+| Measure performance | [Run neofs_fio](#compare-native-and-mounted-io) · [Five-node FUSE results](#exclusive-writers-on-five-nodes) · [Two-node baseline](#earlier-shared-writers-on-two-nodes) · [Metadata benchmarks](#check-metadata-commits-with-nm_bench) |
 | Operate and troubleshoot | [Space](#check-filesystem-space) · [Health and ownership](#check-nm-ownership-and-reporting) · [Offline verification](#check-published-metadata-and-file-data-offline) · [Diagnostics](#diagnose-throughput-and-recovery) |
 
 ## Architecture
@@ -335,7 +335,7 @@ Expect two lines, `NeoFS` and `append`. On volumes formatted before symbolic lin
 | Advisory locks | BSD `flock` and POSIX `F_GETLK`, `F_SETLK`, `F_SETLKW` arbitrate across mounts. The families are independent. Nonblocking conflict returns `EAGAIN`. |
 | Rename and move | A single SDK rename publishes the move, including across shards. Linux `RENAME_NOREPLACE` refuses an existing target. A directory can replace an empty directory, including a striped destination. An occupied destination returns `ENOTEMPTY`. Exchange and whiteout return `EOPNOTSUPP`. |
 | File IO | Positioned IO, append, truncate, `copy_file_range`, sparse `SEEK_DATA` and `SEEK_HOLE`, file and directory sync. Range copies can return short after 256 KiB. Advance by the returned count until EOF or completion. |
-| Attributes | Linux checks mode bits. `chmod`, `chown` and explicit `utimensat` are persistent. Timestamps use milliseconds. Reads leave atime unchanged. A striped directory aggregates activity across reachable stripes. |
+| Attributes | Linux checks mode bits. `chmod`, `chown` and explicit `utimensat` are persistent. Timestamps use milliseconds. The inode owner supplies the time for `UTIME_NOW`. Reads leave atime unchanged. A striped directory aggregates activity across reachable stripes. |
 | Extended attributes | Binary `user.*` names and values with create, replace, list and remove. The 4 KiB bound includes all names, values and fixed fields for one inode. Oversize values return `E2BIG`. Exhausting the aggregate space returns `ENOSPC`. |
 | Allocation | `fallocate` can extend a sparse file, zero a range or punch a hole with `KEEP_SIZE`. Partial edge blocks retain neighboring bytes. There is no physical space reservation. Insert and collapse return `EOPNOTSUPP`. |
 | Special files | Linux can use a FIFO or Unix socket on one mount. Other mounts see the inode. The data channel stays on the local machine. Device nodes are metadata only. |
@@ -347,6 +347,24 @@ By default only the mounting user can access the mount. Linux applies `default_p
 
 Upgrade the NM, SDK, mount and offline tools together. New volumes record symbolic links and inode attributes as separate superblock features. Older software rejects unknown features. Existing volumes keep their original format. Volumes without inode attributes retain the original owner-only behavior and reject the new attribute edits, special files and advisory locks. No mount or restart rewrites a superblock.
 
+### Writers on a mutable mount
+
+Use the normal mount command. An ordinary writable open pins the inode. It acquires an exclusive SDK writer on the first positioned write or size change. Opening with `O_TRUNC` can therefore fail during open. No writer-mode option is required.
+
+| Situation | Behavior |
+| --- | --- |
+| Multiple writable opens on one mount | The mount orders writes by inode, including hard links. Independent opens retain separate offsets and BSD lock owners. Duplicates share the original open description. Applications must order overlapping writes if the winner matters. |
+| Two mounts open the same file for writing | Both can open without truncation. For ordinary positioned writes only one mount obtains the data grant. The other receives `EBUSY` on contention and can retry that rejected write on the same fd. Never replay a write with an uncertain outcome. |
+| One fd closes while others remain | A successful close publishes prior writes. The mount retains the grant through the last writable open description, including references held by mappings. Linux may deliver the final release shortly after close returns. Use bounded backoff for a competing grant. |
+| Append or advisory locking through a writable fd | The owner assigns append offsets. A successful append grant or advisory lock selects shared writes through final release on that mount. A lock uses its own descriptor pin and needs no data grant. A failed lock request leaves the existing writer mode intact. Cooperating writers must honor their locks. |
+| Last name removed or replaced | The old descriptors continue to use the pinned inode. A new file at the original path gets a different inode and an independent writer. |
+
+Aligned, full 4 KiB blocks can return after the SDK appends data and before it publishes the extent map. A cache miss on the same mount drains pending writes before refilling the page. Check every write and barrier result. A failed publication can surface through another writable fd on the same mount.
+
+The SDK can combine queued, non-overlapping exclusive writes on one shard, up to 256 KiB of user data per group. It never waits to fill the group. The mount serializes writes to the same inode, so concurrent writers get the most benefit when they write separate files. A shared writer or a partial-block overwrite still waits for publication.
+
+Both paths retire idle Data Blob append handles in the background. This lets the NM reclaim obsolete segments even when the mount stays up. The file descriptor, inode lease and application locks remain valid. Check `sdk_direct_idle_closes` in the SDK metrics or `idle_closes` in the mount shutdown log. Deploy matching NM, SDK, mount and fsck binaries together for the writable open protocol.
+
 ### Lock lifetime
 
 A BSD lock belongs to the open file description through the last duplicate close. Closing any descriptor for the inode in a process releases that process's POSIX record locks on that mount. An NM persists grants with the file's open lease. After loss of a mount, a new owner may have to wait for the lease to expire. A lease failure can invalidate a handle. Reopen and reacquire the lock before resuming work.
@@ -355,7 +373,7 @@ There is room for 128 lock records per inode and 1,024 pending calls per mount. 
 
 ### Page cache and visibility
 
-The default mount supports shared read-only, shared writable and private mappings. Linux manages file pages outside the SDK memory budget. On a page miss both read-only and read/write descriptors use the SDK's bounded asynchronous read queue. Ordinary writes use write-through mode. Independent inodes can publish concurrently on the existing SDK workers. Writes to the same inode wait for each other, including writes through hard links.
+The default mount supports shared read-only, shared writable and private mappings. Linux manages file pages outside the SDK memory budget. On a page miss both read-only and read/write descriptors use the SDK's bounded asynchronous read queue. The kernel sends ordinary writes to the mount with FUSE writeback caching disabled. The SDK can still [publish aligned writes in the background](#writers-on-a-mutable-mount). Independent inodes can publish concurrently on the existing SDK workers.
 
 The SDK caches extent maps by default. On a mutable reopen the mount drains pending reads of that inode and invalidates the SDK mappings for its open handles, including hard links. This prevents another handle from refilling invalidated Linux pages from an old mapping. For diagnostics, `--cache-extents=false` makes each SDK read consult the owner. This flag leaves the Linux page cache enabled.
 
@@ -742,6 +760,8 @@ With `both`, the tool restores the original data on the same inodes before each 
 
 Shared writers wait for publication of each accepted group. An exclusive writer can return from an aligned full-block `PWrite` after the data append and publish the mapping in the background. Compare IOPS including the final sync. Per-call latency measures a different acknowledgement point in each mode. See [publication and recovery](#publish-writes-and-recover-a-tail) for the visibility rules.
 
+To compare the current mount against native exclusive writes, run the [mounted writer comparison](../../plugin/neofs/bench/README.md#compare-a-mounted-writer-with-the-exclusive-sdk). It checks the common inode, includes the final sync in IOPS and verifies the entire file after close.
+
 ### Read the results
 
 Each JSON record on standard output describes one pass. Each engine starts with fresh files seeded and synced through the SDK. Preparation, opening, closing and final write verification are outside the timed interval. The `writer_mode` field reports the verified SDK writer lease, or `null` for reads and mounted engines. After the last write pass, the tool reopens each file through the SDK and checks the whole file, including untouched blocks. Keep the process exit status with the output.
@@ -753,6 +773,74 @@ Each JSON record on standard output describes one pass. Each engine starts with 
 * A fresh inode starts with cold **client file pages**. The metadata service and backing storage may already have data in memory. A repeat pass on the same offsets measures page reuse when the data fits.
 
 ## Performance measurements
+
+### Exclusive writers on five nodes
+
+**For parallel checkpoints, give each worker a separate file.** With eight jobs writing eight files, FUSE reached 99.4% of native SDK throughput for 4 KiB random overwrites and 95.4% for 64 KiB. With all eight jobs writing one file, the ratios fell to 26.5% and 43.0%. The mount orders writes to the same inode, including through hard links. The native SDK can queue disjoint writes to one inode concurrently and combine them.
+
+#### Cluster and test method
+
+On 2026-12-25 we compared the NeoFS code in `f83befd` with the earlier shared-writer mount from `c79745a` on the same five Alibaba Cloud hosts. Both mounts used the same NM and storage services. The filesystem used three replicas over TCP.
+
+| Role | Hosts | Configuration |
+| --- | --- | --- |
+| Client | 1 × `ecs.g9i.16xlarge`, 64 vCPUs | Linux 6.8. The benchmark SDK and the mount each had a budget of 16 vCPUs and 8 GiB. One engine issued timed IO at a time. |
+| Metadata | 1 × `ecs.c9i.2xlarge`, 8 vCPUs | PostgreSQL, CO, MS and one NM. The NM managed four shards with 4 vCPUs and 8 GiB. |
+| Storage | 3 × `ecs.i4.2xlarge`, 8 vCPUs each | One CS with six RTC workers per host. Each used a 512 GiB data region on a 1,788 GiB local NVMe SSD. |
+
+Concurrent `iperf3` tests between the client and the three storage hosts measured 37.69 Gbit/s outbound and 36.10 Gbit/s inbound at the client. File data traveled directly between the client and the CS hosts.
+
+To repeat the workload, run the [mounted writer comparison](../../plugin/neofs/bench/README.md#compare-a-mounted-writer-with-the-exclusive-sdk) with `--full`. Add `--baseline-mount` to include an earlier mount. Eight jobs shared one descriptor or wrote one file each. Every pass overwrote disjoint offsets across the entire prefilled dataset, in random order with seed 42 or in sequential order. The sequential workload used positioned writes. Append semantics were tested separately.
+
+* At 4 KiB each pass wrote 4,096 blocks (16 MiB). At 64 KiB each pass wrote 1,024 blocks (64 MiB).
+* IOPS includes the final `fsync` on each file. FUSE acquires its lease on the first write. The native SDK acquires it during open, outside the timer. P99 measures individual mounted `pwrite` calls and excludes the final sync.
+* After each three-pass run, the benchmark closed every file, reopened it through the SDK and verified every byte. Preparation, open, close and verification were outside the timed interval.
+
+#### Eight concurrent writers
+
+The SDK and current FUSE columns use medians over nine passes each. The previous FUSE column uses three passes. The SDK used an exclusive writer. Speedup compares the current and previous mounts using unrounded medians. The P99 column gives the median of the per-pass P99 values.
+
+| Overwrite | Files | SDK IOPS | Previous FUSE IOPS | FUSE IOPS | FUSE / SDK | Speedup | FUSE P99, ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB random | 1 | 19,724 | 367 | 5,227 | 26.5% | 14.3× | 6.41 |
+| 4 KiB random | 8 | 20,083 | 1,444 | 19,956 | 99.4% | 13.8× | 1.46 |
+| 64 KiB random | 1 | 6,819 | 339 | 2,935 | 43.0% | 8.7× | 7.04 |
+| 64 KiB random | 8 | 6,936 | 341 | 6,618 | 95.4% | 19.4× | 2.78 |
+| 4 KiB sequential | 1 | 19,671 | 366 | 5,260 | 26.7% | 14.4× | 6.33 |
+| 4 KiB sequential | 8 | 20,265 | 1,439 | 19,491 | 96.2% | 13.5× | 1.48 |
+| 64 KiB sequential | 1 | 7,425 | 353 | 2,975 | 40.1% | 8.4× | 6.85 |
+| 64 KiB sequential | 8 | 7,005 | 359 | 7,167 | 102.3% | 20.0× | 2.28 |
+
+#### Random overwrites across independent files
+
+Each job wrote one file. The eight-job row repeats the main test. The other rows use three passes each. Compare engines within a row because the working set changed with concurrency. These short runs measure client overhead. Size production systems with a sustained workload and the application's sync interval.
+
+| Jobs / files | Total MiB at 4 / 64 KiB | 4 KiB SDK IOPS | 4 KiB FUSE IOPS | 64 KiB SDK IOPS | 64 KiB FUSE IOPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 / 1 | 8 / 32 | 5,755 | 5,457 | 3,265 | 2,954 |
+| 8 / 8 | 16 / 64 | 20,083 | 19,956 | 6,936 | 6,618 |
+| 16 / 16 | 32 / 128 | 32,439 | 30,339 | 6,479 | 6,488 |
+| 32 / 32 | 64 / 128 | 41,663 | 41,929 | 6,188 | 6,056 |
+
+For 64 KiB random writes, increasing concurrency beyond eight jobs yielded little additional throughput. Mounted P99 rose from 2.78 ms at eight jobs to 9.23 ms at 16 and 10.08 ms at 32. The 64-job trial hit the native SDK's configured limit of 32 concurrent calls and returned `BUSY`. It yielded no comparable throughput measurement.
+
+#### Effect of grouping queued writes
+
+The previous mount waited for metadata publication on each write. The [current mount](#writers-on-a-mutable-mount) lets the SDK publish aligned full-block overwrites in the background. The SDK also combines queued disjoint writes on one shard, up to 256 KiB per group, without waiting for more requests.
+
+A separate three-pass test kept exclusive writes enabled and varied multi-block grouping for 64 KiB random overwrites. The append counts come from the paired native SDK runs. The mount could only benefit from grouping when multiple files had writes in flight.
+
+| Jobs / files | Writes per pass | FUSE IOPS before | FUSE IOPS after | Native SDK appends before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 8 / 1 | 512 | 2,963 | 2,768 | 512 → 129 |
+| 8 / 8 | 512 | 3,301 | 7,050 | 512 → 129 |
+| 32 / 32 | 1,024 | 2,540 | 6,347 | 1,024 → 257 |
+
+#### Run exclusions and verification
+
+Two early runs stopped during directory checks while the NM logged timeouts reclaiming old Blobs. Both incomplete runs were excluded. After the SDK began closing idle shared append streams, 457 paired attribute and directory checks succeeded over 92 seconds (P99 3.00 ms). The original descriptor then appended successfully. After unmount, [offline verification](#check-published-metadata-and-file-data-offline) reported `clean` across four shards and 8,224 extents, with zero unpublished records, pending transactions or counter drift.
+
+### Earlier shared writers on two nodes
 
 This short experiment measured client overhead on two Alibaba Cloud `ecs.t6-c1m4.2xlarge` burstable hosts on 2026-12-25. The tested build used the FUSE changes based on KyteStore revision `70def42`. Each host had 8 vCPUs, 32 GiB of RAM, Intel Xeon Platinum 8269CY processors and Ubuntu 24.04 with Linux 6.8. The mount and the benchmark each had a 6 vCPU, 12 GiB SDK budget. Only one engine issued timed operations at once.
 
@@ -782,7 +870,9 @@ flowchart LR
 
 The NM used 3 vCPUs and 6 GiB. The storage host also ran PostgreSQL 16 and three CS processes with separate 3,900 MiB memory-backed AIO images. All three replicas shared one physical failure domain. The results describe this client comparison. They cannot establish production storage bandwidth, media durability or redundancy across machines.
 
-### Eight jobs on eight files
+#### Eight jobs on eight files
+
+These tables record the earlier shared-writer mount and the SDK's default shared writer. Use the mounted writer comparison above to measure the current exclusive path on your own hardware.
 
 The following values are medians of the three seeds in the [comparison script](#run-the-comparison). Random reads show first access to fresh files. Each file is 4 MiB. Percentages compare FUSE to the native SDK. The latency column shows the median of the three FUSE P99 measurements.
 
@@ -795,7 +885,7 @@ The following values are medians of the three seeds in the [comparison script](#
 
 On a second 4 KiB read pass, the mount reached 857,038 IOPS and shared mappings reached 1,318,243 IOPS. Linux could serve the 32 MiB working set from memory. The SDK read through the storage client again and reached 13,216 IOPS. These repeat-pass rates should not be used to size storage or network throughput.
 
-### Sequential IO and contention
+#### Sequential IO and contention
 
 The following are individual diagnostic runs. Sequential tests used the same file sizes and operation counts with `--advice=normal`. The shared-file tests used one 32 MiB file, eight jobs, and 768 or 128 operations in total at 4 or 64 KiB respectively.
 
@@ -808,7 +898,7 @@ The following are individual diagnostic runs. Sequential tests used the same fil
 | 4 KiB random overwrite, one file | 383 | 102 | 104 |
 | 64 KiB random overwrite, one file | 93 | 92 | 105 |
 
-* **Parallel writers.** Shard a checkpoint across files. The mount queues independent inodes on SDK workers, taking one local copy of the borrowed kernel request. Each reply waits for the SDK's publication result. Writes to a single inode remain ordered across all handles, including hard links. The shared-file run reached only one outstanding mount write.
+* **Parallel writers.** Shard a checkpoint across files. The mount queues independent inodes on SDK workers, taking one local copy of the borrowed kernel request. Writes to a single inode remain ordered across all handles, including hard links. The shared-file run reached only one outstanding mount write.
 * **Repeated reads.** A Linux page hit avoids a call into the mount. Mapped access can also avoid copying the data to a separate user buffer. Budget for initial faults during model startup. A random-access hint on a 64 KiB mapping can produce sixteen 4 KiB faults per operation.
 * **Publication latency.** Mapped stores can complete quickly while sync is still expensive. Include sync and check its return code before announcing a checkpoint. Monitor the entire publication interval in production.
 
