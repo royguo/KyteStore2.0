@@ -40,12 +40,12 @@ Status Namespace::Pins(Journal& journal) {
         if (n.nlink) return Corrupt();
         n.upload = true;
       } else {
-        const auto sequence = token & ~(kReadOnlyPin | kSingleWriterToken);
+        const auto sequence = IsWritePin(token) ? token & ~kWritePin : token & ~(kReadOnlyPin | kSingleWriterToken);
         if (!sequence || sequence >= journal.Next() || n.upload) return Corrupt();
         if (token & kSingleWriterToken) {
           if (n.writer || (token & kReadOnlyPin)) return Corrupt();
           n.writer = true;
-        } else if (peer) {
+        } else if (IsWritePin(token) != bool(peer)) {
           return Corrupt();
         }
       }

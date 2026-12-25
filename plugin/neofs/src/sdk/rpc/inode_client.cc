@@ -551,6 +551,8 @@ class InodeClient::Impl : public ReadTransport {
     request.name = "_";
     Reply reply;
     auto s = Call(static_cast<uint16_t>(h.inode), request, reply, grouped, more);
+    if (s.ok() && request.op == Op::OpenFile && (!reply.entries.empty() || !reply.results.empty() || reply.more))
+      return Error(KYTESTORE_OUTCOME_UNKNOWN);
     if (s.ok() && request.op == Op::SeekExtent && (!reply.entries.empty() || !reply.results.empty() || reply.more))
       return Error(KYTESTORE_PROTOCOL_ERROR);
     if (s.ok() && request.WriteBatch() &&
@@ -1117,12 +1119,13 @@ Status InodeClient::RecoverLease(Inode parent, std::string_view name, Inode inod
                : Error(KYTESTORE_CLOSED);
 }
 Status InodeClient::OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options, bool replace,
-                             uint64_t* eof, ReaderProof* revision) const {
+                             uint64_t* eof, ReaderProof* revision, bool write_pin) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   if (!ValidOpenOptions(options)) return Error(KYTESTORE_INVALID_ARGUMENT);
   std::string data;
   auto flags =
       OpenFlags(options) | (replace ? kOpenReplace : 0) | (eof ? kOpenAtEnd : 0) | (revision ? kOpenRevision : 0);
+  if (write_pin) flags |= kOpenWritePin;
   if (!options.attributes.Empty() && !impl_->filesystem.inode_attributes) return Error(KYTESTORE_UNSUPPORTED);
   auto s = impl_->Component({Op::OpenFile, parent, name, 0, attributes::Creation(options.attributes), 0, flags},
                             nullptr, &data);
@@ -1156,6 +1159,21 @@ Status InodeClient::OpenFile(Inode parent, std::string_view name, OpenToken& out
   if (!s.ok()) return s;
   if (!DecodeOpenReply(data, impl_->options.shard_count, flags, out, eof, revision))
     return Error(KYTESTORE_OUTCOME_UNKNOWN);
+  return {};
+}
+Status InodeClient::AcquireWriter(OpenToken pin, sdk::WriterMode mode, OpenToken& out) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  if (!IsWritePin(pin.token) || (mode != sdk::WriterMode::kShared && mode != sdk::WriterMode::kExclusive))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  Request r{Op::OpenFile};
+  if (mode == sdk::WriterMode::kExclusive) r.limit = kOpenSingleWriter;
+  std::string data;
+  auto s = impl_->Handle(pin, r, &data);
+  if (!s.ok()) return s;
+  OpenToken key;
+  if (!DecodeOpenReply(data, impl_->options.shard_count, r.limit, key) || key.inode != pin.inode)
+    return Error(KYTESTORE_OUTCOME_UNKNOWN);
+  out = key;
   return {};
 }
 Status InodeClient::SeekExtent(OpenToken h, uint64_t offset, SeekWhence whence, uint64_t& result) const {

@@ -194,6 +194,11 @@ Status FileSystem::ReadNames(std::span<const Request* const> requests, Reply& ou
   return {};
 }
 Status FileSystem::Single(const Request& r, Reply& out) {
+  // A mount pin and all writers acquired through it must belong to a
+  // registered SDK. CheckOpen below verifies the pin before CheckWriters
+  // and Grant in the same shard FIFO turn.
+  if (r.op == Op::OpenFile && (r.token || (r.limit & kOpenWritePin)) && !r.sender)
+    return Error(KYTESTORE_INVALID_ARGUMENT);
   if (!r.direct && intents_.NamePending(r.parent, &r.name)) return Error(KYTESTORE_BUSY);
   auto access = Mutates(r.op) ? Tables::Access::Edit : Tables::Access::Point;
   if (r.op == Op::PRead && r.limit > kMaxFileBytes) access = Tables::Access::Scan;

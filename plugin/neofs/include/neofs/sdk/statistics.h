@@ -12,6 +12,7 @@ struct ClientStats {
   uint64_t direct_syncs = 0;           // Verified MS length publications.
   uint64_t direct_publishes = 0;       // NM acknowledgments, one per publication group.
   uint64_t direct_errors = 0;          // Groups ending with an error.
+  uint64_t direct_idle_closes = 0;     // Active append streams retired after an idle interval.
   uint64_t direct_append_us = 0;       // Wall microseconds accumulated across SDK appends.
   uint64_t direct_sync_us = 0;         // Wall microseconds in SyncBlobMeta.
   uint64_t direct_publish_us = 0;      // Wall microseconds from publish submission to NM reply.

@@ -157,6 +157,8 @@ Status FileSystem::Attributes(const Request& r, Reply& out) {
   }
   sdk::AttributeChange change;
   if (!attributes::Decode(r.Bytes(), change)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (change.access_time_ms == attributes::kNow) change.access_time_ms = t.EditTime();
+  if (change.modification_time_ms == attributes::kNow) change.modification_time_ms = t.EditTime();
   s = Modify(a, change);
   if (!s.ok()) return s;
   a.change_time_ms = t.EditTime();

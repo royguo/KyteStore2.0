@@ -57,13 +57,15 @@ int SetFields(fuse_req_t req, Inode id, const struct stat& attr, int mask) {
   if (mask & FUSE_SET_ATTR_MODE) edit.owner.mode = attr.st_mode & 07777;
   if (mask & FUSE_SET_ATTR_UID) edit.owner.uid = attr.st_uid;
   if (mask & FUSE_SET_ATTR_GID) edit.owner.gid = attr.st_gid;
-  timespec now{};
-  if ((mask & (FUSE_SET_ATTR_ATIME_NOW | FUSE_SET_ATTR_MTIME_NOW)) && clock_gettime(CLOCK_REALTIME, &now)) return errno;
-  if (mask & (FUSE_SET_ATTR_ATIME | FUSE_SET_ATTR_ATIME_NOW)) {
-    if (int e = Millis(mask & FUSE_SET_ATTR_ATIME_NOW ? now : attr.st_atim, edit.access_time_ms)) return e;
+  if (mask & FUSE_SET_ATTR_ATIME_NOW)
+    edit.access_time_ms = attributes::kNow;
+  else if (mask & FUSE_SET_ATTR_ATIME) {
+    if (int e = Millis(attr.st_atim, edit.access_time_ms)) return e;
   }
-  if (mask & (FUSE_SET_ATTR_MTIME | FUSE_SET_ATTR_MTIME_NOW)) {
-    if (int e = Millis(mask & FUSE_SET_ATTR_MTIME_NOW ? now : attr.st_mtim, edit.modification_time_ms)) return e;
+  if (mask & FUSE_SET_ATTR_MTIME_NOW)
+    edit.modification_time_ms = attributes::kNow;
+  else if (mask & FUSE_SET_ATTR_MTIME) {
+    if (int e = Millis(attr.st_mtim, edit.modification_time_ms)) return e;
   }
   // chown(-1,-1) leaves ownership intact but still touches ctime.
   return Errno(State(req).client.SetAttributes(id, edit));

@@ -77,6 +77,7 @@ class DataWriter {
   Timers background_;                              // One lazy worker shared by all shard streams.
   std::unique_ptr<Publishers> publishers_;         // Per-shard FIFO with a shared SDK budget.
   std::atomic<uint64_t> prefetched_{0}, used_{0};  // Speculative opens and useful rollovers.
+  std::atomic<uint64_t> idle_closes_{0};           // Idle append streams retired while the client remains open.
   std::mutex mutex_;                               // Only guards the lane map.
   std::unordered_map<uint16_t, std::shared_ptr<Lane>> lanes_;  // One FIFO per active shard.
   std::atomic<uint64_t> bytes_{0}, appends_{0}, syncs_{0}, commits_{0},

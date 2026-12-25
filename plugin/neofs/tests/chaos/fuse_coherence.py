@@ -16,25 +16,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fuse"))
 from locking import check_conflict, verify_conflict
 from page_cache import check_failover
 from smoke import mounted
+from writers import after_release, expect_busy
 
 
 def expire_mount(binary, address, work, env, survivor):
     path = survivor / "interrupted-writer"
     expected = b"acknowledged-before-mount-loss"
+    positioned = survivor / "interrupted-exclusive"
+    positioned.touch()
     path.touch()
-    with path.open("r+b", buffering=0) as observer:
+    with path.open("r+b", buffering=0) as observer, positioned.open("r+b", buffering=0) as rival:
         with mounted(binary, address, work, env, "lost", "lost", crash=True) as lost:
             started = time.monotonic()
             fd = os.open(lost / path.name, os.O_RDWR)
             check_conflict(fd, observer)
             assert os.write(fd, expected) == len(expected)
             os.fsync(fd)
-        try:
-            os.close(fd)
-        except OSError as e:
-            # A disconnected kernel mount can no longer run its flush.
-            if e.errno not in {errno.ENOTCONN, errno.EIO, errno.ENODEV}:
-                raise
+            writer = os.open(lost / positioned.name, os.O_WRONLY)
+            assert os.pwrite(writer, b"a" * 8192, 0) == 8192
+            os.fdatasync(writer)
+        for orphan in (fd, writer):
+            try:
+                os.close(orphan)
+            except OSError as e:
+                # A disconnected kernel mount can no longer run its flush.
+                if e.errno not in {errno.ENOTCONN, errno.EIO, errno.ENODEV}:
+                    raise
+        expect_busy(os.pwrite, rival.fileno(), b"bad", 0)
+        assert positioned.read_bytes() == b"a" * 8192
         verify_conflict(observer)
         for lock in (fcntl.flock, fcntl.lockf):
             while True:
@@ -47,6 +56,9 @@ def expire_mount(binary, address, work, env, survivor):
                     time.sleep(1)
             # File leases live for 60s. Allow for the guest's clock skew.
             assert time.monotonic() - started > 50, "released a still-live lease"
+        after_release(rival.fileno(), b"b" * 4096, timeout=30)
+    assert positioned.read_bytes() == b"b" * 4096 + b"a" * 4096
+    positioned.unlink()
     assert path.read_bytes() == expected
     path.unlink()
     print("TEST crashed mount, retained locks, lease expiry, data intact PASS", flush=True)

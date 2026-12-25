@@ -30,6 +30,12 @@ static void ResolveEntry(fuse_req_t req, fuse_ino_t parent, const char* name, En
       break;
     case EntryOp::Lookup:
       status = mount.client.Stat(directory, name, info, child, extra);
+      if (status.ok() && !info.directory) {
+        mount.writes.Wait(info.inode);
+        bool changed = false;
+        if (int error = mount.writers.Publish(info.inode, &changed)) return (void)fuse_reply_err(req, error);
+        if (changed) status = mount.client.Stat(directory, name, info, child, extra);
+      }
       break;
     case EntryOp::MakeDir: {
       sdk::DirectoryOptions options;
@@ -68,6 +74,7 @@ static void Link(fuse_req_t req, fuse_ino_t id, fuse_ino_t parent, const char* n
   const Node& node = from->second;
   if (node.directory != DirectoryHandle{}) return (void)fuse_reply_err(req, EPERM);
   const auto& dest = to->second.directory;
+  if (int error = mount.writers.Publish(id)) return (void)fuse_reply_err(req, error);
   auto status = mount.client.Link(node.parent, node.name, dest, name, id);
   if (!status.ok()) {
     if (status.code == KYTESTORE_CONFLICT) return (void)fuse_reply_err(req, ESTALE);

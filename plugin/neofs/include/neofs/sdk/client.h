@@ -375,7 +375,10 @@ class Client {
   Status HasType(std::string_view path, std::optional<bool> directory, bool& found) const;
   Status ReadNext(DirectoryStream& stream, std::optional<FileInfo>& entry, InodeAttributes* fields) const;
   void BindDirectory(Inode id, DirectoryHandle& out) const;
-  enum class OpenMode { Standard, Replace, Append };
+  enum class OpenMode { Standard, Replace, Append, WritePin };
+  // Mounts retain independent open descriptions. A live writable pin can
+  // acquire a data lease without resolving the name a second time.
+  Status AcquireWriter(const FileHandle& pin, WriterMode mode, FileHandle& out) const;
   Status OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options, OpenMode mode,
                 ReaderProof* revision = nullptr) const;
   Status Walk(std::string_view path, bool recursive, bool files_only, const Visitor& visit,

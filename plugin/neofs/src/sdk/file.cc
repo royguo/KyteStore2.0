@@ -138,7 +138,8 @@ Status Client::OpenAt(DirectoryRef parent, std::string_view name, FileHandle& ou
     auto state = std::make_shared<FileHandle::State>(impl_->info, options);
     const auto sent = std::chrono::steady_clock::now();
     auto s = impl_->ops.OpenFile(id, name, state->file->key, options, mode == OpenMode::Replace,
-                                 mode == OpenMode::Append ? &state->file->position : nullptr, revision);
+                                 mode == OpenMode::Append ? &state->file->position : nullptr, revision,
+                                 mode == OpenMode::WritePin);
     if (!s.ok()) return s;
     state->file->renewal = impl_->ops.Track(state->file->key, sent);
     out.inode = state->file->key.inode;
@@ -146,6 +147,20 @@ Status Client::OpenAt(DirectoryRef parent, std::string_view name, FileHandle& ou
     out.state_ = std::move(state);
     return Status{};
   });
+}
+Status Client::AcquireWriter(const FileHandle& pin, WriterMode mode, FileHandle& out) const {
+  auto s = impl_->Check(pin);
+  if (!s.ok()) return s;
+  if (out.inode) return Error(KYTESTORE_INVALID_ARGUMENT);
+  auto state = std::make_shared<FileHandle::State>(impl_->info, OpenOptions{.writer_mode = mode});
+  const auto sent = std::chrono::steady_clock::now();
+  s = impl_->ops.AcquireWriter(pin.state_->file->key, mode, state->file->key);
+  if (!s.ok()) return s;
+  state->file->renewal = impl_->ops.Track(state->file->key, sent);
+  out.inode = state->file->key.inode;
+  out.token = state->file->key.token;
+  out.state_ = std::move(state);
+  return {};
 }
 Status Client::Dup(const FileHandle& source, FileHandle& out) const {
   auto s = impl_->Check(source);

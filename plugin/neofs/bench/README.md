@@ -42,6 +42,19 @@ of Data Blob appends from deferred metadata publication. Use `sync_ms` to check 
 much work remains at the final barrier. Compare lease modes separately from thread count
 and async queue depth.
 
+## Compare a mounted writer with the exclusive SDK
+
+Run [compare_mount.py](fio/compare_mount.py) against an existing mutable mount and its matching SDK namespace. Optionally add `--baseline-mount=/path/to/old-mount` for a second mounted client on the same filesystem. Use separate empty mount points.
+
+```bash
+python3 bench/fio/compare_mount.py build/neofs_fio --mount-target="$HOME/neofs" \
+  --coordinator=127.0.0.1:9000 --namespace=10 --cpus=2 --memory-mib=4096 >mounted-writes.jsonl
+```
+
+Eight jobs overwrite an 8 MiB file or eight 1 MiB files on a disposable filesystem. Each engine uses fresh files, seed 42 and three passes with a final sync per file in every pass. Each pass writes 512 blocks of 4 KiB or 128 blocks of 64 KiB across the files. Random and sequential runs use the same non-overlapping block schedule across engines. The starting engine rotates between cases. Each engine closes the files and verifies every byte through the SDK before reporting its passes. Standard output contains the measurements. Standard error shows median IOPS and the ratio of mounted to SDK IOPS.
+
+Add `--full` for the five-node comparison. Each pass covers the entire prefilled dataset, 4,096 operations at 4 KiB (16 MiB) or 1,024 at 64 KiB (64 MiB). For one file all jobs share a descriptor. For eight files each job has its own descriptor. Neither workload appends to EOF. The first mounted write includes the cost of acquiring a writer lease. The SDK acquires its lease at open, before timing starts.
+
 ## NM metadata benchmark
 
 Run `./nm_bench.sh --interval=32768` from `plugin/neofs` for a 2 GiB file with 4 KiB random overwrites.

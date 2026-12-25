@@ -1,11 +1,38 @@
 #include <chrono>
 
 #include "index/filesystem.h"
+#include "index/lease_record.h"
 
 namespace neofs {
 constexpr size_t kInlineUnlinkLimit = 1u << 20;
 constexpr size_t kReapExtents = 256;
 static Status InvalidRetirement() { return Error(KYTESTORE_CORRUPTION); }
+
+// Only the last directory entry of an exclusively written file needs this
+// check. A live writable mount description preserves its peer's data lease
+// through unlink. Unrelated readers must not prolong a native writer.
+static Status PinnedWriter(Tables& t, Inode id, std::string_view writer, bool& pinned) {
+  uint64_t until, owner = 0;
+  auto s = Expiration(writer, until, false, &owner);
+  if (!s.ok() || !owner) return s;
+  std::vector<std::pair<uint64_t, std::string>> rows;
+  for (auto from = kWritePin;;) {
+    rows.clear();
+    s = t.Scan(kOpenFiles, id, from, rows, kMaxBatch, kWritePin + kSequenceLimit - 1);
+    if (!s.ok()) return s;
+    for (auto& [token, bytes] : rows) {
+      uint64_t peer = 0;
+      s = Expiration(bytes, until, false, &peer);
+      if (!s.ok()) return s;
+      if (owner == peer && t.EditTime() < until) {
+        pinned = true;
+        return {};
+      }
+      from = token + 1;
+    }
+    if (rows.size() < kMaxBatch) return {};
+  }
+}
 
 // The caller removes exactly one directory entry in the same private edit.
 Status FileSystem::DropLink(Tables& t, Inode id, uint64_t transaction) {
@@ -17,14 +44,18 @@ Status FileSystem::DropLink(Tables& t, Inode id, uint64_t transaction) {
   if (!f.nlink) return InvalidRetirement();
   if (auto status = TouchLinks(t, id); !status.ok()) return status;
   if (--f.nlink) return files.Store(id, f);
-  // The last link revokes only exclusive writers. Reader and shared pins
-  // keep their original inode. A failed preview cannot change the live hint.
+  // Revoke a native exclusive writer, preserving mount-pinned descriptions.
+  // A failed preview cannot change the live hint.
   if (single_writers_.contains(id)) {
     std::vector<std::pair<uint64_t, std::string>> writers;
     s = t.Scan(kOpenFiles, id, kSingleWriterToken, writers, 2, kReadOnlyPin - 1);
     if (!s.ok()) return s;
     if (writers.size() > 1) return InvalidRetirement();
     if (!writers.empty()) {
+      bool pinned = false;
+      s = PinnedWriter(t, id, writers.front().second, pinned);
+      if (!s.ok()) return s;
+      if (pinned) return files.Store(id, f);
       s = t.Drop(kOpenFiles, id, writers.front().first);
       if (!s.ok()) return s;
     }

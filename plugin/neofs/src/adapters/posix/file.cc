@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdio>
 
+#include "adapters/posix/writers.h"
 #include "sdk/client_impl.h"
 
 namespace neofs::sdk::posix {
@@ -62,9 +63,6 @@ int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode ex
                   ReaderProof* revision, CreationAttributes attributes) {
   if (handle_.inode) return EBADF;
   OpenOptions options;
-  // Shared writers publish each successful append or positioned write before
-  // returning. FUSE close must not depend on the later RELEASE callback to
-  // make data visible to a different mount.
   options.attributes = attributes;
   options.writer_mode = WriterMode::kShared;
   switch (flags & O_ACCMODE) {
@@ -83,17 +81,40 @@ int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode ex
   options.create = options.exclusive = !expected;
   // Never send O_TRUNC with a name-based open. A concurrent rename could
   // otherwise truncate an unrelated replacement between lookup and open.
-  auto status = client_.OpenAt(parent, name, handle_, options, Client::OpenMode::Standard, revision);
+  // The pin keeps the identity and locks of this open description. A
+  // separate data lease is only needed when the application first writes.
+  const bool pin = writers_ && options.access != FileAccess::kReadOnly;
+  if (pin) options.access = FileAccess::kReadOnly;
+  auto status = client_.OpenAt(parent, name, handle_, options,
+                               pin ? Client::OpenMode::WritePin : Client::OpenMode::Standard, revision);
   if (!status.ok()) return Errno(status);
   // A hard-link alias or an older descriptor may fault the newly
   // invalidated Linux pages. Drop mappings on all handles for this inode
   // before returning OPEN, without waiting for the next token heartbeat.
   if (expected) client_.impl_->ops.Reopen(handle_.inode);
   flags_ = flags;
-  if (!expected) return 0;
-  int error = handle_.inode != expected ? ESTALE : (flags & O_TRUNC) ? Truncate(0) : 0;
+  int error = expected && handle_.inode != expected ? ESTALE : 0;
+  if (!error && pin) writer_ = &writers_->Attach(handle_.inode);
+  if (!error && expected && (flags & O_TRUNC)) error = Truncate(0);
   if (error) Close();
   return error;
+}
+
+int File::PrepareWriter(bool shared) const {
+  if (!writer_) return 0;
+  return writer_->Prepare(client_, shared, [&](WriterMode mode, FileHandle& out) {
+    return Errno(client_.AcquireWriter(handle_, mode, out));
+  });
+}
+
+const FileHandle& File::DataHandle() const { return writer_ && writer_->handle.inode ? writer_->handle : handle_; }
+void File::Written() {
+  if (writer_ && !writer_->shared) writer_->pending = true;
+}
+int File::Lock(const AdvisoryLock& lock, AdvisoryLock* conflict) const {
+  auto apply = [&] { return Errno(client_.FileLock(handle_, lock, conflict)); };
+  if (writer_ && !conflict && lock.type != LockType::kUnlock) return writer_->AcquireLock(client_, apply);
+  return apply();
 }
 
 bool File::ReadOnly() const { return handle_.inode && (flags_ & O_ACCMODE) == O_RDONLY; }
@@ -113,36 +134,46 @@ int File::ReadAsync(int64_t offset, size_t count, Client::ReadCallback done) con
   if (count > kMaxRangeBytes) return EFBIG;
   return Errno(client_.PReadAsync(handle_, offset, count, std::move(done)));
 }
-int File::SubmitWrite(int64_t offset, std::string_view data, bool writeback, std::function<void(int)> done) {
+int File::SubmitWrite(int64_t offset, std::string_view data, bool writeback, int request_flags,
+                      std::function<void(int)> done) {
   if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;
   if (offset < 0 || !done) return EINVAL;
   if (data.size() > kMaxRangeBytes) return EFBIG;
   // libfuse borrows the input only through the callback. Detach once and
-  // let concurrent files reach the existing shared-writer batch queue.
-  // The kernel reply still waits for the NM publication and any O_SYNC.
-  auto result = client_.impl_->ops.Runtime().Post([this, offset, bytes = std::string(data), writeback,
-                                                   done = std::move(done)](kytestore_status_t code) noexcept {
-    int error = EIO;
-    try {
-      error = code != KYTESTORE_OK ? Errno({code, {}}) : writeback ? Writeback(offset, bytes) : Write(offset, bytes);
-    } catch (const std::bad_alloc&) {
-      error = ENOMEM;
-    } catch (...) {
-      error = EIO;
-    }
-    done(error);
-  });
+  // let concurrent files reach the SDK. Only an eligible exclusive write
+  // may complete after the data append and before metadata publication.
+  const auto kind = ClassifyWrite(writeback, request_flags);
+  auto result = client_.impl_->ops.Runtime().Post(
+      [this, offset, bytes = std::string(data), kind, done = std::move(done)](kytestore_status_t code) noexcept {
+        int error = EIO;
+        try {
+          if (code != KYTESTORE_OK)
+            error = Errno({code, {}});
+          else if (kind == WriteKind::Writeback)
+            error = Writeback(offset, bytes);
+          else
+            error = WriteAt(offset, bytes, kind == WriteKind::Append);
+        } catch (const std::bad_alloc&) {
+          error = ENOMEM;
+        } catch (...) {
+          error = EIO;
+        }
+        done(error);
+      });
   return result.ok() ? 0 : Errno(result);
 }
-int File::Write(int64_t offset, std::string_view data) {
+int File::Write(int64_t offset, std::string_view data) { return WriteAt(offset, data, flags_ & O_APPEND); }
+int File::WriteAt(int64_t offset, std::string_view data, bool append) {
   if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;
   if (offset < 0) return EINVAL;
   if (data.size() > kMaxRangeBytes) return EFBIG;
   if (data.empty()) return 0;
+  if (int error = PrepareWriter(append)) return error;
   // The inode owner assigns the append offset. Never compute EOF locally.
   uint64_t actual;
-  auto status = (flags_ & O_APPEND) ? client_.Append(handle_, data, actual) : client_.PWrite(handle_, offset, data);
+  auto status = append ? client_.Append(DataHandle(), data, actual) : client_.PWrite(DataHandle(), offset, data);
   if (!status.ok()) return Errno(status);
+  Written();
   if (flags_ & O_DSYNC) return Sync((flags_ & O_SYNC) != O_SYNC);
   return 0;
 }
@@ -150,22 +181,30 @@ int File::Writeback(int64_t offset, std::string_view data) {
   if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;
   if (offset < 0) return EINVAL;
   if (data.size() > kMaxRangeBytes || data.size() > static_cast<uint64_t>(INT64_MAX - offset)) return EFBIG;
-  return data.empty() ? 0 : Errno(client_.PWrite(handle_, offset, data));
+  if (data.empty()) return 0;
+  if (int error = PrepareWriter()) return error;
+  auto s = client_.PWrite(DataHandle(), offset, data);
+  if (!s.ok()) return Errno(s);
+  Written();
+  // A kernel writeback can arrive after close(2), without a later FLUSH.
+  return Flush();
 }
 int File::CopyRangeTo(int64_t from, File& target, int64_t to, size_t count, size_t& copied) const {
   copied = 0;
   if (!Id() || !target.Id() || (flags_ & O_ACCMODE) == O_WRONLY || (target.flags_ & O_ACCMODE) == O_RDONLY ||
-      (target.flags_ & O_APPEND))
+      (!target.writers_ && (target.flags_ & O_APPEND)))
     return EBADF;
   if (&client_ != &target.client_) return EXDEV;
   if (from < 0 || to < 0) return EINVAL;
   if (Id() == target.Id() && count > static_cast<size_t>(std::max(from, to) - std::min(from, to))) return EINVAL;
+  if (int error = target.PrepareWriter()) return error;
   // A large copy cannot monopolize the foreground FUSE loop. Bound each
   // reply to one range, so there is no partial prefix on a failed write.
   uint64_t progress;
   auto status =
-      client_.CopyFileRange(handle_, from, target.handle_, to, std::min<size_t>(count, kMaxRangeBytes), progress);
+      client_.CopyFileRange(handle_, from, target.DataHandle(), to, std::min<size_t>(count, kMaxRangeBytes), progress);
   if (!status.ok()) return Errno(status);
+  if (progress) target.Written();
   if (progress && (target.flags_ & O_DSYNC)) {
     if (auto error = target.Sync((target.flags_ & O_SYNC) != O_SYNC)) return error;
   }
@@ -174,13 +213,16 @@ int File::CopyRangeTo(int64_t from, File& target, int64_t to, size_t count, size
 }
 int File::Truncate(int64_t size) {
   if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;
-  return size < 0 ? EINVAL : Errno(client_.Truncate(handle_, size));
+  if (size < 0) return EINVAL;
+  if (int error = PrepareWriter()) return error;
+  return Errno(client_.Truncate(DataHandle(), size));
 }
 int File::Allocate(int64_t offset, int64_t length, RangeMode mode) {
   if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;
   if (offset < 0 || length <= 0) return EINVAL;
   if (length > INT64_MAX - offset) return EFBIG;
-  return Errno(client_.AllocateRange(handle_, offset, length, mode));
+  if (int error = PrepareWriter()) return error;
+  return Errno(client_.AllocateRange(DataHandle(), offset, length, mode));
 }
 int File::SetModificationTime(int64_t mtime_ms) {
   return handle_.inode ? Errno(client_.SetModificationTime(handle_, mtime_ms)) : EBADF;
@@ -196,16 +238,27 @@ int File::SeekExtent(int64_t offset, int whence, int64_t& found) const {
 }
 int File::Flush() const {
   if (!handle_.inode) return EBADF;
+  if (writer_) return writer_->Publish(client_);
   return (flags_ & O_ACCMODE) == O_RDONLY ? 0 : Errno(client_.Flush(handle_));
 }
 int File::Sync(bool data_only) const {
   if (!handle_.inode) return EBADF;
-  return Errno(data_only ? client_.FDataSync(handle_) : client_.FSync(handle_));
+  if (writer_ && writer_->failure) return writer_->failure;
+  int error = Errno(data_only ? client_.FDataSync(DataHandle()) : client_.FSync(DataHandle()));
+  if (writer_ && writer_->handle.inode) {
+    if (!error) writer_->pending = false;
+    if (error) writer_->failure = error;
+  }
+  return error;
 }
 int File::Close() {
   if (!handle_.inode) return EBADF;
+  // Release the data grant before the last descriptor pin. Unlink must
+  // see the pin until the writer has published its entire prefix.
+  int error = writer_ ? writers_->Detach(handle_.inode) : 0;
+  writer_ = nullptr;
   auto status = client_.CloseFile(handle_);
   handle_ = {};
-  return Errno(status);
+  return error ? error : Errno(status);
 }
 }  // namespace neofs::sdk::posix

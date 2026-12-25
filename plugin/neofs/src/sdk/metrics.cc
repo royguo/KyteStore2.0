@@ -157,6 +157,7 @@ Status Client::GetMetricsText(std::string& text) const {
   metrics.Counter("sdk_direct_publishes", s.direct_publishes);
   metrics.Counter("sdk_direct_publish_us", s.direct_publish_us);
   metrics.Counter("sdk_direct_errors", s.direct_errors);
+  metrics.Counter("sdk_direct_idle_closes", s.direct_idle_closes);
   metrics.Counter("sdk_space_queries", s.space_queries);
   metrics.Counter("sdk_space_cache_hits", s.space_cache_hits);
   metrics.Counter("sdk_space_failures", s.space_failures);

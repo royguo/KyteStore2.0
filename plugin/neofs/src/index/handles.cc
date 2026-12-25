@@ -149,8 +149,9 @@ Status FileSystem::CheckOpen(Tables& t, Inode id, uint64_t token, uint64_t sende
   if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? Error(KYTESTORE_CLOSED) : s;
   uint64_t deadline, peer = 0;
   s = Expiration(bytes, deadline, false, &peer);
-  if (peer && sender && peer != sender) return Error(KYTESTORE_CLOSED);
   if (!s.ok()) return s;
+  if (IsWritePin(token) && (!peer || peer != sender)) return Error(KYTESTORE_CLOSED);
+  if (peer && sender && peer != sender) return Error(KYTESTORE_CLOSED);
   return Now() < deadline ? Status{} : Error(KYTESTORE_CLOSED);
 }
 Status FileSystem::Close(Tables& t, Inode inode, uint64_t token) {
@@ -169,7 +170,7 @@ Status FileSystem::ReleaseLease(Tables& t, Inode inode, uint64_t token) {
 }
 Status FileSystem::UpdateLease(Tables& t, Inode id, uint64_t token, uint64_t peer) {
   if (!token) return Error(KYTESTORE_NO_SPACE);
-  auto s = t.Put(kOpenFiles, id, token, Deadline(Now(), token & kSingleWriterToken ? peer : 0));
+  auto s = t.Put(kOpenFiles, id, token, Deadline(Now(), (token & kSingleWriterToken) || IsWritePin(token) ? peer : 0));
   return s.ok() ? t.Stage(config_.capacity) : s;
 }
 
@@ -218,7 +219,8 @@ Status FileSystem::Expire(bool& changed) {
     uint64_t deadline, peer = 0;
     s = Expiration(r.data, deadline, NumberAt(key.name, 9) == 0, &peer);
     if (!s.ok()) return s;
-    if (deadline <= now && !DrainWriter(peer)) expired.emplace_back(key.rank, NumberAt(key.name, 9));
+    const auto token = NumberAt(key.name, 9);
+    if (deadline <= now && (IsWritePin(token) || !DrainWriter(peer))) expired.emplace_back(key.rank, token);
     if (expired.size() == 16) break;
   }
   if (rows.size() < kScanRows && expired.size() < 16) next = {};
