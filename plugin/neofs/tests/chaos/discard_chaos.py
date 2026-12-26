@@ -1,5 +1,6 @@
 """Verify an interior UNMAP on three replicas, then audit and reread after a cold restart."""
 import re
+import signal
 import select
 import subprocess
 import time
@@ -108,7 +109,18 @@ def exercise_discard(args, env, cluster, owners, start, event, diagnostics, insp
             time.sleep(0.25)
         raise RuntimeError(f"incomplete CS reclamation: before={before}, after={sample}")
 
-    run("seed")
+    # Crash with the grant outstanding. A clean SDK exit sends ReleaseData
+    # immediately and GC is then correct to skip the protected phase.
+    with subprocess.Popen(client("seed"), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as producer:
+        try:
+            if not select.select([producer.stdout], [], [], 120)[0] or producer.stdout.readline().strip() != b"seeded":
+                raise RuntimeError("producer did not verify its committed image")
+        finally:
+            producer.kill()
+        if producer.wait(timeout=10) != -signal.SIGKILL:
+            raise RuntimeError(f"producer exited before the crash: {producer.returncode}")
+    diagnostics()
+    event("discard-producer-crash")
     time.sleep(2)  # Let the next CS metrics window observe the seeded allocations.
     before = wait()
     with subprocess.Popen(client("watch"), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as reader:

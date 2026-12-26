@@ -216,10 +216,39 @@ def check_cached_opens(left, right):
         path.write_bytes(b"ok")
     path.unlink()
     check_cached_aliases(left, right)
+    check_replaced_type(left, right)
     check_local_size_change(left, right)
     check_cached_ancestor(left, right)
     check_cached_overwrite(left, right)
     print("TEST cached opens revalidate size, replacement, deletion and writable identity PASS", flush=True)
+
+
+def check_replaced_type(left, right):
+    # Retain a positive lookup on the consumer. The old inode survives
+    # under an alias. Rewalking the path must precede any truncation.
+    for kind in ("symlink", "directory"):
+        current = left / ("type-" + kind)
+        cached = right / current.name
+        old = left / (current.name + ".saved")
+        current.write_bytes(b"old")
+        assert cached.read_bytes() == b"old"
+        current.rename(old)
+        if kind == "symlink":
+            target = left / "type-target"
+            target.write_bytes(b"original")
+            current.symlink_to(target.name)
+            cached.write_bytes(b"new")
+            assert target.read_bytes() == b"new"
+            current.unlink()
+            target.unlink()
+        else:
+            current.mkdir()
+            rejected(errno.EISDIR, os.open, cached, os.O_WRONLY | os.O_TRUNC)
+            assert list(cached.iterdir()) == []
+            current.rmdir()
+        assert old.read_bytes() == b"old"
+        old.unlink()
+    print("TEST truncate after remote replacement by symlink or directory PASS", flush=True)
 
 
 def check_cached_ancestor(left, right):
@@ -430,7 +459,35 @@ def check_parallel_directory(left, right):
     print("TEST parallel sibling LOOKUP, READDIR, replacement, hard link and last unlink PASS", flush=True)
 
 
+def check_exclusive_publish(left, right):
+    # A cached name can survive a remote unlink. A single new publisher
+    # must win O_EXCL even when both mounts have concurrent contenders.
+    path = left / "publish-once"
+    peer = right / path.name
+    path.write_bytes(b"previous")
+    assert peer.read_bytes() == b"previous"
+    path.unlink()
+
+    def publish(index):
+        try:
+            writer = (path if index % 2 else peer).open("xb", buffering=0)
+        except FileExistsError:
+            return None
+        with writer:
+            assert writer.write(bytes([index]) * 8193) == 8193
+            os.fsync(writer.fileno())
+        return index
+
+    winners = [winner for winner in burst(range(16), publish) if winner is not None]
+    assert len(winners) == 1, winners
+    assert path.read_bytes() == peer.read_bytes() == bytes(winners) * 8193
+    path.unlink()
+    print("TEST one successful publisher from 16 exclusive creates across mounts PASS", flush=True)
+
+
 def check_replacements(left, right, *, strict=False):
+    check_exclusive_publish(left, right)
+
     def missing(target):
         # Only zero-TTL stat observes removal immediately. In both modes a
         # NEW open must fail even with warm pages and a retained descriptor.

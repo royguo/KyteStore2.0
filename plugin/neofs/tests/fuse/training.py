@@ -143,6 +143,32 @@ def images(a, b):
         print(f"TEST ImageFolder via symlinks, DataLoader workers={workers}, two epochs PASS", flush=True)
 
 
+def file_store(left, right):
+    # Each instance owns a different cached offset. FileStore serializes
+    # the on-disk append with flock after opening its file.
+    stores = [dist.FileStore(str(root / "coordination"), 4) for root in (left, right, left, right)]
+    for store in stores:
+        store.set_timeout(datetime.timedelta(seconds=20))
+
+    def publish(rank):
+        store = stores[rank]
+        values = []
+        for step in range(12):
+            store.set(f"record-{rank}-{step}", bytes([rank, step]))
+            values.append(store.add("published", 1))
+        return values
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        values = [value for lane in pool.map(publish, range(4)) for value in lane]
+    assert sorted(values) == list(range(1, 49)), values
+    for rank in range(4):
+        other = stores[rank ^ 1]
+        for step in range(12):
+            key = f"record-{rank}-{step}"
+            assert other.check([key]) and other.get(key) == bytes([rank, step]), key
+    print("TEST four PyTorch FileStore instances, 48 increments and peer records PASS", flush=True)
+
+
 def rank_main(rank, roots, weight):
     # Force FileStore to coordinate through two separate mount processes.
     rendezvous = (roots[rank] / "gloo-rendezvous").resolve().as_uri()
@@ -199,4 +225,5 @@ if __name__ == "__main__":
         model_shards(producer, consumer, tensor)
         mapped_dataset(producer, consumer)
         images(producer, consumer)
+        file_store(producer, consumer)
         distributed(producer, consumer, tensor)

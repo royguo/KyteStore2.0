@@ -207,14 +207,20 @@ static void Run(const char* endpoint, bool cold) {
     OK(reader.GetWriterLease(path, observed));
     CHECK(observed.active && observed.exclusive && observed.lease_id == original.lease_id);
     CHECK(hit(other, 6));
-    // The old grant cannot serve even a hot extent. Only the application
-    // may rebind the name, and a fresh pin must learn its own mapping.
+    // Change the bytes under the new grant. Reusing the old mapping
+    // would now be observable even if the inode and length are identical.
+    const auto old_token = pin.token;
+    const auto marker_version = step + 7;
+    OK(writer.PWrite(w, 0, Value(marker_version)));
+    OK(writer.FSync(w));
     auto stale_read = reader.PReadAsync(pin, 0, kMaxFileBytes).get();
     CHECK(stale_read.status.code == KYTESTORE_CLOSED && stale_read.data.empty());
     CHECK(reader.CloseFile(pin).code == KYTESTORE_CLOSED);
     OK(reader.OpenFile(path, pin, {.access = FileAccess::kReadOnly}));
-    CHECK(pin.inode == w.inode);
-    CHECK(!hit(pin, step - 1));
+    CHECK(pin.inode == w.inode && pin.token != old_token);
+    // OPEN can install the first extent directly. Check every byte on
+    // the first read, including a hit, then require a reusable mapping.
+    Wait([&] { return hit(pin, marker_version); });
     FileHandle rival;
     CHECK(reader.OpenFile(path, rival, {.writer_mode = WriterMode::kExclusive}).code == KYTESTORE_BUSY);
     auto reject = [&](uint64_t target, uint64_t fence) {
@@ -283,7 +289,7 @@ static void Run(const char* endpoint, bool cold) {
     CHECK(bytes == Value(step));
     Wait([&] {
       OK(reader.PRead(pin, 0, Value(step).size(), bytes));
-      CHECK(bytes == Value(step) || bytes == Value(step - 1));
+      CHECK(bytes == Value(step) || bytes == Value(marker_version));
       return bytes == Value(step);
     });
     // A cached prefix from the old owner must not escape. Resume from
