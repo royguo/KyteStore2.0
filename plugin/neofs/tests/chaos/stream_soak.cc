@@ -356,6 +356,12 @@ void SparseBlob(Client& sdk, std::string_view mode) {
     OK(sdk.GetStats(shard, s));
     CHECK(s.data_segments == 1 && s.data_live_bytes == 2 * kept);
     Verify(sdk, name, seed, 2 * keep);
+    // Keep the SDK alive until the driver kills the producer. A normal
+    // destructor releases its Data Blob and eliminates the grant window.
+    std::puts("seeded");
+    std::fflush(stdout);
+    pollfd stop{0, POLLIN, 0};
+    CHECK(poll(&stop, 1, 30000) > 0);
     return;
   }
   if (mode == "discard-watch") {

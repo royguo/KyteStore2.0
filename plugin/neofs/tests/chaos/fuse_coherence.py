@@ -13,6 +13,7 @@ import time
 from chaos_checks import OUTAGE_SECONDS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fuse"))
+from checkpoint import check_generations, publish
 from locking import check_conflict, verify_conflict
 from metadata_races import check_replacements
 from page_cache import check_failover
@@ -24,6 +25,10 @@ def expire_mount(binary, address, work, env, survivor):
     path = survivor / "interrupted-writer"
     expected = b"acknowledged-before-mount-loss"
     positioned = survivor / "interrupted-exclusive"
+    final = survivor / "committed"
+    final.write_bytes(b"before")
+    assert final.read_bytes() == b"before"
+    checkpoint = b"published" * 8193
     positioned.touch()
     path.touch()
     with path.open("r+b", buffering=0) as observer, positioned.open("r+b", buffering=0) as rival:
@@ -36,13 +41,23 @@ def expire_mount(binary, address, work, env, survivor):
             writer = os.open(lost / positioned.name, os.O_WRONLY)
             assert os.pwrite(writer, b"a" * 8192, 0) == 8192
             os.fdatasync(writer)
-        for orphan in (fd, writer):
+            # Simulate a trainer that committed step N, then lost the mount
+            # after an fsync for N+1 but before its publish rename.
+            pending = lost / "pending"
+            committed = publish(pending, lost / final.name, checkpoint)
+            partial = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            assert os.write(partial, b"unpublished") == 11
+            os.fsync(partial)
+        for orphan in (fd, writer, partial):
             try:
                 os.close(orphan)
             except OSError as e:
                 # A disconnected kernel mount can no longer run its flush.
                 if e.errno not in {errno.ENOTCONN, errno.EIO, errno.ENODEV}:
                     raise
+        with final.open("rb", buffering=0) as opened:
+            assert os.fstat(opened.fileno()).st_ino == committed
+            assert opened.read() == checkpoint
         expect_busy(os.pwrite, rival.fileno(), b"bad", 0)
         assert positioned.read_bytes() == b"a" * 8192
         verify_conflict(observer)
@@ -59,6 +74,11 @@ def expire_mount(binary, address, work, env, survivor):
             assert time.monotonic() - started > 50, "released a still-live lease"
         after_release(rival.fileno(), b"b" * 4096, timeout=30)
     assert positioned.read_bytes() == b"b" * 4096 + b"a" * 4096
+    assert final.read_bytes() == checkpoint
+    assert (survivor / "pending").read_bytes() == b"unpublished"
+    final.unlink()
+    (survivor / "pending").unlink()
+    print("TEST crashed publisher preserves last rename and keeps the next step separate PASS", flush=True)
     positioned.unlink()
     assert path.read_bytes() == expected
     path.unlink()
@@ -68,6 +88,7 @@ def expire_mount(binary, address, work, env, survivor):
 def exercise_mounts(binary, address, work, env, transition):
     with mounted(binary, address, work, env, "left", "left") as left:
         with mounted(binary, address, work, env, "strict", "strict", metadata_ttl_ms=0) as strict:
+            check_generations(left, strict, metadata_ttl_ms=0)
             check_replacements(left, strict, strict=True)
         with mounted(binary, address, work, env, "right", "right") as right:
             check_failover(left, right, transition)

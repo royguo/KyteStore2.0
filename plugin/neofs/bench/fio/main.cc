@@ -13,6 +13,7 @@
 #include <thread>
 #include <utility>
 
+#include "../budget.h"
 #include "neofs/sdk.h"
 #include "registration.h"
 #include "workload.h"
@@ -313,6 +314,7 @@ static int Main(std::vector<std::string_view> args) {
     if (auto err = r.Resolve({}, std::move(flags)); !err.empty()) throw std::invalid_argument(err);
     if (auto err = w.Validate(); !err.empty()) throw std::invalid_argument(err);
     Check(SizeResources(options, AvailableResources(), false, resources), "resource plan");
+    if (w.engine == "sdk" || w.engine == "all") sdk::bench::WarnSdkConcurrency("jobs", w.jobs, resources.max_calls);
   }
   if (action != cfg::Action::Run) {
     std::fputs(cfg::Report(action, r.Rows()).c_str(), stdout);

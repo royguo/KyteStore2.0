@@ -142,6 +142,10 @@ An aligned write through an automatically renewed exclusive handle can return be
 
 ### POSIX and FUSE
 
+A new open validates a cached regular file against its name. A remote replacement can also change the **file type**. For example, Linux can reject a directory open with `ENOTDIR` before sending `OPEN` for a cached regular file. Retry after the metadata TTL or use `--metadata-ttl-ms=0` for trees that frequently change type. A truncating open checks identity before modifying the file. If the old name now resolves to a symlink, Linux must resolve the new target. Use `O_NOFOLLOW` to reject a final symlink.
+
+On an already open descriptor, `fstat` can still return a cached **link count** after another mount replaces or unlinks the last name. The descriptor and its mapping remain tied to the original inode while its lease is valid. A link count of 1 does not prove the name still points to that inode. Use `--metadata-ttl-ms=0` to observe changes to the count immediately. The [checkpoint test](../../plugin/neofs/tests/fuse/checkpoint.py) checks descriptor identity, size and data immediately and verifies that the count reaches zero after cache expiry.
+
 | Area | Boundary and action |
 | --- | --- |
 | [Path attributes](#ch10) | On a private writable mount, `stat` can lag a remote change by up to `--metadata-ttl-ms` (default 10,000 ms). Use `--metadata-ttl-ms=0` for polling. If a rename makes a cached binding ambiguous, `OPEN` may return `ESTALE`. Resolve the path again. Open the file and use `fstat` to inspect the object you will read. |
@@ -881,6 +885,12 @@ A BSD lock belongs to the open file description through the last duplicate close
 
 There is room for 128 lock records per inode and 1,024 pending calls per mount. Excess requests return `ENOLCK`. Blocking requests retry from the dispatcher, which can still serve an unlock or interrupt. Order lock acquisition in the application to avoid deadlock. Use traditional process locks for byte ranges. Open-file-description locks have no separate interoperability guarantee.
 
+For a file shared by cooperating processes, **take the lock before seeking to EOF or reading the record**. Two processes can open the same file before either one locks it. On a mutable mount, a successful [lock acquisition](../../plugin/neofs/bindings/fuse/locks.cc) invalidates the inode's SDK extents, Linux attributes and clean data pages before the system call returns. This also covers equal-length overwrites and applies with a zero metadata TTL. The [notification worker](../../plugin/neofs/bindings/fuse/lookup_cache.cc) leaves the dispatcher available for page faults. Unlocked IO does not use this step.
+
+After granting a lock, the [mount](../../plugin/neofs/bindings/fuse/metadata.cc) stops assigning a positive TTL to new name and attribute replies for that inode until Linux forgets it. Previously cached names still need validation. The lock follows the open file. Replacing the name leaves the new file outside the old lock. Other training files keep their normal cache policy.
+
+All participants must use the same lock family and cover the same bytes. Flush application buffers and synchronize dirty shared mappings before unlocking. An acquisition that returns `EIO` during cache invalidation can still hold the remote grant. Stop IO and close the descriptor and its duplicates before reacquiring. See the [two-mount tests](../../plugin/neofs/tests/fuse/locking.py).
+
 ### Page cache and visibility
 
 The default mount supports shared read-only, shared writable and private mappings. Linux manages file pages outside the SDK memory budget. On a page miss both read-only and read/write descriptors use the SDK's bounded asynchronous read queue. The kernel sends ordinary writes to the mount with FUSE writeback caching disabled. The SDK can still [publish aligned writes in the background](#ch12). Independent inodes can publish concurrently on the existing SDK workers.
@@ -977,13 +987,15 @@ For a sharded model, write every shard under a new version directory and wait fo
 
 ### Check the training workflow
 
-Use a FUSE-enabled development host and the [cluster test prerequisites](../../plugin/neofs/README.md#plugin-and-cluster-tests). Install matching CPU PyTorch and torchvision packages with Gloo, plus Pillow, NumPy, safetensors and filelock. The earlier CPU example used PyTorch 2.9.1. The [training test](../../plugin/neofs/tests/fuse/training.py) reports the actual Python and PyTorch versions. Run it with two independent mounts.
+Use a FUSE-enabled development host and the [cluster test prerequisites](../../plugin/neofs/README.md#plugin-and-cluster-tests). Install matching CPU PyTorch and torchvision packages with Gloo, plus Pillow, NumPy, safetensors and filelock. The [training test](../../plugin/neofs/tests/fuse/training.py) reports the actual Python and PyTorch versions. Run it with two independent mounts.
 
 ```sh
 ./plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --fuse-pytorch --limited
 ```
 
 Look for `PASS` on the mapped checkpoint reload, the four concurrent weight reads, all three NumPy generations, each DataLoader worker count and both distributed checkpoint rounds. Confirm that a previously mapped checkpoint retains the old values after replacement. Measure cold startup and hot reads separately using the [IO comparison](#ch16).
+
+Check the `four PyTorch FileStore instances` and `Gloo file rendezvous` results. The first test increments one counter concurrently from 4 instances on two mounts. It requires each value from 1 to 48 exactly once and verifies every record from a peer. The second test runs rendezvous and distributed checkpointing in two processes. Both tests use CPU workers.
 
 ### Test data formats, engines and table commits
 
@@ -1047,6 +1059,8 @@ The joint Spark test controls one writer per table. In a concurrent deployment, 
 | A single rename commits | The target name resolves to the moved inode. Open references to a replaced file keep their old identity. | For a multi-file checkpoint, publish a manifest only after every file has succeeded. |
 
 An existing native reader with cached inline bytes or extents can lag until token refresh. A Linux mapping on another mount provides neither live updates nor snapshot isolation. To hand off a mapped file, finish writes, check `msync(MS_SYNC)` and `fsync`, then reopen and remap on the consumer. Follow the [mount rules](#ch10) for append, locking and immutable datasets.
+
+The [checkpoint regression](../../plugin/neofs/tests/fuse/checkpoint.py) publishes 24 versions. On each publication, 16 readers open the new version. Old descriptors and mappings remain open through the final unlink. The [mount crash test](../../plugin/neofs/tests/chaos/fuse_coherence.py) stops the publisher after it syncs the next temporary file and before it renames it. Recover the last successful replacement through its published name and inspect the temporary file separately. The presence of a temporary file alone cannot establish publication.
 
 ### Publish writes and recover a tail
 
@@ -1284,6 +1298,8 @@ The checker replays KyteTree checkpoints and WAL, validates ancestry, links, pin
 
 ### Diagnose throughput and recovery
 
+If file rendezvous stalls, confirm that all participants use the same volume, a path unique to this job and the same lock family. Check the mount log for `NeoFS FUSE lock cache refresh failed`. Record the inode and errno. On this error, [close the descriptor and its duplicates](#ch10) and check published records before retrying. Keep the rendezvous file intact while participants still use it.
+
 Compare counter deltas over the same workload interval using [`GetClientStats()` and `GetStats(shard, out)`](../../plugin/neofs/include/neofs/sdk/statistics.h). Separate intervals at process restarts and handoffs. Keep the timestamp, release revision, IDs, effective settings, final status and cause with the [logs and metrics](#ch14).
 
 | Symptom | Diagnose and recover | Verify |
@@ -1394,6 +1410,85 @@ In the separate [direct SDK trial](../../plugin/neofs/bench/README.md#direct-io-
 
 ### Performance measurements
 
+The tables below describe the named builds on the specified machines. Use them as historical baselines. A new release needs a new run on the target hardware. Compare first reads separately from repeats that can hit the client page cache.
+
+#### Training and parallel IO on five hosts with local NVMe storage
+
+On 2026-12-26 we tested the build based on `b5d7c7a` with the FUSE lock handoff fix. SHA-256 prefixes identify the mount (`d6c5dbd64d26`), `neofs_training` (`766ecee0186e`), `neofs_fio` (`4db43bf118ec`) and NM (`7765c33e81c7`). All hosts ran Linux 6.8 in the same Alibaba Cloud zone. File data used TCP and 3 replicas.
+
+| Role | Hosts | Settings |
+| --- | --- | --- |
+| Client | 1 × `ecs.g9i.16xlarge`, 64 vCPUs | The SDK and the writable FUSE mount each had 16 vCPUs and 8 GiB. Extent caching was enabled. Eligible mount entries had a 10 s TTL. |
+| Metadata | 1 × `ecs.c9i.2xlarge`, 8 vCPUs | PostgreSQL, CO, MS and one NM. NM had 4 vCPUs and 8 GiB for 4 shards with 32,768 cached pages per shard, 256 MiB segments and a 1 KiB inline limit. |
+| Storage | 3 × `ecs.i4.2xlarge`, 8 vCPUs each | Each CS used 8 GiB, 6 RTC workers, 24 partitions and a 512 GiB image on a local 1,788 GiB NVMe drive. |
+
+Concurrent `iperf3` runs to all storage hosts measured 36.09 Gbit/s inbound and 37.69 Gbit/s outbound at the client. Each result below is the median of 3 verified runs with seeds 42, 43 and 44. Only one client path ran at a time. We did not flush the server caches between tests.
+
+##### Read individual training samples
+
+We used `neofs_training` to shuffle 65,536 independent 4 KiB files across 4 shards in batches of 8. Workers opened, read, verified and closed every sample without a separate application `stat`. File P99 uses the lower edge of its latency histogram bucket. NM RPCs per file include batched closes and background traffic during the pass. Image decoding and GPU work are excluded.
+
+![At 32 workers, SDK and FUSE read 53,565 and 35,106 files/s on the first pass and 54,908 and 96,729 on the repeat.](images/neofs/training-nvme.svg)
+
+At 32 workers, first-pass mean open time was 167 µs for the SDK and 532 µs for FUSE. Mean read time was 269 and 322 µs. The extra time was concentrated in opening files. On the repeat, FUSE could reuse Linux file pages and issued far fewer attribute queries. Use the first pass for datasets too large for client memory.
+
+##### Read and overwrite existing files
+
+Each cell lists **SDK / FUSE**. In `neofs_fio`, 16 synchronous jobs shared 8 prefilled 256 MiB files. Each pair of jobs took alternate blocks in an ordered or shuffled list without overlap. Each run used fresh inodes. The table shows the first read pass. FUSE used the matching random or sequential access hint. Linux readahead can serve many small sequential calls with a larger read.
+
+Writes used the exclusive writer and overwrote existing offsets. Throughput includes the final sync of all files. Call percentiles exclude it. Each read checked the bytes for its file and offset. After writing, the benchmark closed the files and reopened them through the SDK for full verification outside the timed interval.
+
+| Access | IOPS | MiB/s | P50 (ms) | P99 (ms) | Final sync (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB · Random read | 60,442 / 50,272 | 236.1 / 196.4 | 0.255 / 0.315 | 0.446 / 0.441 | — |
+| 4 KiB · Random overwrite | 28,951 / 17,114 | 113.1 / 66.8 | 0.473 / 0.374 | 1.823 / 6.735 | 3.442 / 3.438 |
+| 4 KiB · Sequential read | 60,715 / 464,627 | 237.2 / 1,815.0 | 0.254 / 0.001 | 0.431 / 0.462 | — |
+| 4 KiB · Sequential overwrite | 28,903 / 17,307 | 112.9 / 67.6 | 0.471 / 0.374 | 1.815 / 6.712 | 3.468 / 3.618 |
+| 64 KiB · Random read | 41,666 / 31,678 | 2,604.1 / 1,979.9 | 0.355 / 0.492 | 0.543 / 0.739 | — |
+| 64 KiB · Random overwrite | 6,138 / 6,606 | 383.6 / 412.9 | 2.134 / 1.037 | 4.529 / 8.517 | 4.957 / 4.340 |
+| 64 KiB · Sequential read | 41,510 / 33,549 | 2,594.4 / 2,096.8 | 0.354 / 0.419 | 0.557 / 2.884 | — |
+| 64 KiB · Sequential overwrite | 5,737 / 6,528 | 358.6 / 408.0 | 2.167 / 1.027 | 9.988 / 8.930 | 4.071 / 5.435 |
+
+To measure the effect of file sharing, we repeated the random overwrites with 16 jobs on 16 independent 128 MiB files. Both layouts wrote 2 GiB per pass.
+
+| Client | 8 files IOPS | 16 files IOPS | 8 files P99 (ms) | 16 files P99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 4 KiB · SDK | 28,951 | 28,606 | 1.823 | 1.826 |
+| 4 KiB · FUSE | 17,114 | 26,418 | 6.735 | 1.902 |
+| 64 KiB · SDK | 6,138 | 6,135 | 4.529 | 4.772 |
+| 64 KiB · FUSE | 6,606 | 6,157 | 8.517 | 4.669 |
+
+On this workload, moving to a file per writer brought FUSE to 92.4% of SDK throughput at 4 KiB. FUSE call P99 fell from 6.735 to 1.902 ms. For checkpoint writers, separate the output files first and keep the final sync.
+
+##### Choosing read concurrency
+
+We also doubled the synchronous readers on the same 8-file layout. This table compares the first random read pass on fresh files.
+
+| Client | 16 jobs IOPS | 32 jobs IOPS | 16 jobs P99 (ms) | 32 jobs P99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 4 KiB · SDK | 60,442 | 90,577 | 0.446 | 0.917 |
+| 4 KiB · FUSE | 50,272 | 49,982 | 0.441 | 1.342 |
+| 64 KiB · SDK | 41,666 | 72,003 | 0.543 | 0.837 |
+| 64 KiB · FUSE | 31,678 | 31,635 | 0.739 | 1.695 |
+
+The SDK gained throughput at 32 jobs. On this mount, FUSE delivered about the same IOPS with higher tail latency. Start with 16 jobs for this layout and measure first reads before increasing concurrency. The SDK took only 0.46 s to read 2 GiB at 64 KiB with 32 jobs. Use a longer interval to estimate sustained bandwidth.
+
+At 16 jobs we also compared the bytes requested from each CS across both FUSE read passes. The busiest CS served 98.0% of the total at 4 KiB and 33.6% at 64 KiB. Small single-group reads favor an existing connection. Healthy reads can spread across replicas at 64 KiB. Inspect per-CS counters alongside client throughput when sizing a single mount.
+
+##### Metadata updates during training
+
+In a separate 32-worker test on 32,768 samples, a writer changed timestamps on 16 unrelated files in another directory through the same mount, pausing 25 ms after each call. Median SDK first-pass throughput fell from 51,653 to 43,378 files/s. NM `PRead` requests rose from 0 to 5,130. FUSE repeat reads fell from 96,085 to 59,908 files/s. The sample contents did not change. Benchmark concurrent checkpoint activity if it overlaps training in production.
+
+##### Verification and exclusions
+
+During the initial run, an OS update restarted metadata services and a random overwrite returned `PWrite unavailable`. We excluded the interrupted series and reran it after recovery. Across 524,288 blocks, 191,970 matched the original value and 332,318 matched the new value at that exact file and offset. The interrupted pass had no final sync. This check cannot establish which unsynced writes will survive a failure.
+
+Two mounts on the same host verified 24 checkpoint replacements with 16 concurrent readers while retaining old file descriptors and read-only mappings. With 8 writers alternating through file locks, both mounts saw all 864 records across 3 runs.
+
+A separate check across two hosts verified 24 further publications, the original descriptor and mapping, and an identical set of 288 lock-protected records.
+
+After the measurements, we stopped the clients and NM. Offline `neofs_fsck` reported `clean` across all 4 shards. After restarting the NM and remounting, we verified inode identity, size, link count and SHA-256 for 64 synchronized files and 16 additional hard links. The 8 inventory candidates may include preallocated segments or pending reclamation. Leave those objects to NeoFS.
+
 #### Exclusive writers on five nodes
 
 **For parallel checkpoints, give each worker a separate file.** With eight jobs writing eight files, FUSE throughput for 4 KiB random overwrites reached 99.4% of native SDK throughput. At 64 KiB it reached 95.4%. With all eight jobs writing one file, the ratios fell to 26.5% and 43.0%. The mount orders writes to the same inode, including through hard links. The native SDK can queue disjoint writes to one inode concurrently and combine them.
@@ -1434,6 +1529,19 @@ For random overwrites across 8 files, FUSE sustained 77.95 MiB/s at 4 KiB and 41
 | 4 KiB sequential | 8 | 20,265 | 1,439 | 19,491 | 96.2% | 13.5× | 1.48 |
 | 64 KiB sequential | 1 | 7,425 | 353 | 2,975 | 40.1% | 8.4× | 6.85 |
 | 64 KiB sequential | 8 | 7,005 | 359 | 7,167 | 102.3% | 20.0× | 2.28 |
+
+##### Random write latency and final sync
+
+On the same five hosts, the single-file penalty was visible before the final sync. This table uses the same nine random overwrite passes for each engine. The first two timing columns give per-call P99. The last two give the total time to synchronize all files at the end of each pass. Each cell is a median in milliseconds.
+
+| IO | Files | SDK P99 | FUSE P99 | SDK final sync | FUSE final sync |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 1 | 1.47 | 6.41 | 2.52 | 2.23 |
+| 4 KiB | 8 | 1.51 | 1.46 | 3.20 | 3.19 |
+| 64 KiB | 1 | 3.03 | 7.04 | 3.02 | 2.87 |
+| 64 KiB | 8 | 2.54 | 2.78 | 3.50 | 3.71 |
+
+For 4 KiB writes, switching from one shared file to eight files reduced FUSE P99 from 6.41 ms to 1.46 ms, even as the final sync grew from 2.23 ms to 3.19 ms. Keep the final sync when evaluating checkpoint completion.
 
 ##### Random overwrites across independent files
 
@@ -1499,6 +1607,10 @@ The following are individual diagnostic runs. Sequential tests used the same fil
 Repeated reads can hit the Linux page cache. Mapping can save a copy, but a random-access hint on a 64 KiB mapping can trigger sixteen 4 KiB faults. Include initial faults when measuring model startup. Mapped writes may complete quickly while sync remains expensive. Check sync results before publishing a checkpoint.
 
 The tests verified returned bytes and completed an offline check of all four shards after cleanup. The small dataset, CPU credits and short samples can change the ranking. Repeat with the target checkpoint sizes, rank count and working set.
+
+#### Benchmark concurrency
+
+Check the resolved SDK budget with `--check-config`. Both `neofs_fio` and `neofs_training` warn when the number of synchronous native callers exceeds `max_calls`. A warning does not clamp concurrency or retry `BUSY`. A mount-only run has a separate admission budget. Size the mount as well when comparing the two APIs.
 
 ### Measure small-file training IO
 

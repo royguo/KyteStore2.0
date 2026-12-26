@@ -34,6 +34,24 @@ static void AttributesAfterUnlink() {
   CHECK(posix::ResolveAttributes(12, 0, info, files) == 0);
 }
 
+static void ReplacedBeforePin() {
+  auto lookup = [](FileInfo& info) {
+    info.inode = 200;
+    return 0;
+  };
+  for (int error : {EINVAL, EISDIR, EOPNOTSUPP}) {
+    CHECK(posix::ResolvePinFailure(100, error, lookup) == ESTALE);
+    CHECK(posix::ResolvePinFailure(200, error, lookup) == error);
+    CHECK(posix::ResolvePinFailure(100, error, [](FileInfo&) { return ENOENT; }) == ESTALE);
+    CHECK(posix::ResolvePinFailure(100, error, [](FileInfo&) { return EIO; }) == EIO);
+  }
+  int calls = 0;
+  for (int error : {EBUSY, EIO, ETIMEDOUT, EACCES, ENOSPC}) {
+    CHECK(posix::ResolvePinFailure(100, error, [&](FileInfo&) { return ++calls; }) == error);
+  }
+  CHECK(!calls);
+}
+
 static void Capacity() {
   auto fs = posix::Volume({});
   CHECK(fs.f_frsize == 4096 && fs.f_blocks == 0 && fs.f_bfree == 0);
@@ -47,6 +65,7 @@ static void Capacity() {
 int main() {
   neofs::test::AttributesAfterUnlink();
   neofs::test::Capacity();
+  neofs::test::ReplacedBeforePin();
   using namespace neofs::sdk;
   CHECK(posix::Errno({}) == 0);
   CHECK(posix::Errno({KYTESTORE_NOT_FOUND, {}}) == ENOENT);

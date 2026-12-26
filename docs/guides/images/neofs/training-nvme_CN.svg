@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1248" height="648" viewBox="0 0 1248 648" role="img" aria-labelledby="title description" font-family="Arial, Helvetica, Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400">
+<title id="title">NeoFS · 五节点训练样本读取</title><desc id="description">首读和复读 65,536 个独立的 4 KiB 文件。两种客户端都逐个打开、读取并关闭文件。</desc>
+<defs>
+<linearGradient id="back" x2="1" y2=".8"><stop stop-color="#10273f"/><stop offset="1" stop-color="#081626"/></linearGradient>
+<linearGradient id="sdk"><stop stop-color="#3986e8"/><stop offset="1" stop-color="#87caff"/></linearGradient>
+<linearGradient id="fuse"><stop stop-color="#159e95"/><stop offset="1" stop-color="#58e0be"/></linearGradient>
+<pattern id="dots" patternUnits="userSpaceOnUse" width="17" height="17"><circle cx="4" cy="4" r="1" fill="#678eab" opacity=".15"/></pattern>
+</defs>
+<rect x="0" y="0" width="1248" height="648" rx="20" fill="url(#back)"/>
+<rect x="1" y="82" width="1246" height="550" rx="0" fill="url(#dots)"/>
+<rect x="43" y="48" width="8" height="11" rx="2" fill="#81c6ff"/>
+<rect x="55" y="39" width="8" height="20" rx="2" fill="#81c6ff"/>
+<rect x="67" y="30" width="8" height="29" rx="2" fill="#55e1c2"/>
+<text x="99" y="56" font-size="30" text-anchor="start" fill="#eef6ff">NeoFS</text>
+<rect x="209" y="30" width="2" height="30" rx="3" fill="#2a485e"/>
+<text x="231" y="55" font-size="26" text-anchor="start" fill="#eef6ff">五节点训练样本读取</text>
+<text x="1202" y="53" font-size="21" text-anchor="end" fill="#b2c8dc">4 KiB 文件  ·  NVMe  ·  3 副本</text>
+<rect x="42" y="80" width="1164" height="2" rx="3" fill="#2a485e"/>
+<text x="55" y="122" font-size="20" text-anchor="start" fill="#b2c8dc">并发数</text>
+<text x="166" y="122" font-size="20" text-anchor="start" fill="#b2c8dc">读取</text>
+<text x="301" y="122" font-size="20" text-anchor="start" fill="#b2c8dc">客户端</text>
+<text x="904" y="122" font-size="19" text-anchor="end" fill="#b2c8dc">文件/秒</text>
+<text x="1051" y="122" font-size="19" text-anchor="end" fill="#b2c8dc">P99 (ms)</text>
+<text x="1193" y="122" font-size="19" text-anchor="end" fill="#b2c8dc">NM RPC/文件</text>
+<rect x="40" y="144" width="1168" height="92" rx="6" fill="#102236"/>
+<text x="82" y="198" font-size="25" text-anchor="middle" fill="#eef6ff">16</text>
+<text x="166" y="198" font-size="21" text-anchor="start" fill="#eef6ff">首读</text>
+<text x="301" y="177" font-size="21" text-anchor="start" fill="#81c6ff">SDK</text>
+<rect x="390" y="162" width="396" height="14" rx="4" fill="#1d3b53"/>
+<rect x="390" y="162" width="119.66" height="14" rx="4" fill="url(#sdk)"/>
+<text x="904" y="177" font-size="23" text-anchor="end" fill="#81c6ff">30,217</text>
+<text x="1051" y="177" font-size="22" text-anchor="end" fill="#eef6ff">0.672</text>
+<text x="1193" y="177" font-size="22" text-anchor="end" fill="#eef6ff">2.00</text>
+<text x="301" y="216" font-size="21" text-anchor="start" fill="#55e1c2">FUSE</text>
+<rect x="390" y="201" width="396" height="14" rx="4" fill="#1d3b53"/>
+<rect x="390" y="201" width="95.91" height="14" rx="4" fill="url(#fuse)"/>
+<text x="904" y="216" font-size="23" text-anchor="end" fill="#55e1c2">24,220</text>
+<text x="1051" y="216" font-size="22" text-anchor="end" fill="#eef6ff">0.832</text>
+<text x="1193" y="216" font-size="22" text-anchor="end" fill="#eef6ff">2.32</text>
+<rect x="40" y="245" width="1168" height="92" rx="6" fill="#10293e"/>
+<text x="82" y="299" font-size="25" text-anchor="middle" fill="#eef6ff">16</text>
+<text x="166" y="299" font-size="21" text-anchor="start" fill="#eef6ff">复读</text>
+<text x="301" y="278" font-size="21" text-anchor="start" fill="#81c6ff">SDK</text>
+<rect x="390" y="263" width="396" height="14" rx="4" fill="#1d3b53"/>
+<rect x="390" y="263" width="122.44" height="14" rx="4" fill="url(#sdk)"/>
+<text x="904" y="278" font-size="23" text-anchor="end" fill="#81c6ff">30,920</text>
+<text x="1051" y="278" font-size="22" text-anchor="end" fill="#eef6ff">0.672</text>
+<text x="1193" y="278" font-size="22" text-anchor="end" fill="#eef6ff">2.00</text>
+<text x="301" y="317" font-size="21" text-anchor="start" fill="#55e1c2">FUSE</text>
+<rect x="390" y="302" width="396" height="14" rx="4" fill="#1d3b53"/>
+<rect x="390" y="302" width="357.18" height="14" rx="4" fill="url(#fuse)"/>
+<text x="904" y="317" font-size="23" text-anchor="end" fill="#55e1c2">90,198</text>
+<text x="1051" y="317" font-size="22" text-anchor="end" fill="#eef6ff">0.248</text>
+<text x="1193" y="317" font-size="22" text-anchor="end" fill="#eef6ff">1.08</text>
+<rect x="40" y="346" width="1168" height="92" rx="6" fill="#102236"/>
+<text x="82" y="400" font-size="25" text-anchor="middle" fill="#eef6ff">32</text>
+<text x="166" y="400" font-size="21" text-anchor="start" fill="#eef6ff">首读</text>
+<text x="301" y="379" font-size="21" text-anchor="start" fill="#81c6ff">SDK</text>
+<rect x="390" y="364" width="396" height="14" rx="4" fill="#1d3b53"/>
+<rect x="390" y="364" width="212.12" height="14" rx="4" fill="url(#sdk)"/>
+<text x="904" y="379" font-size="23" text-anchor="end" fill="#81c6ff">53,565</text>
+<text x="1051" y="379" font-size="22" text-anchor="end" fill="#eef6ff">1.088</text>
+<text x="1193" y="379" font-size="22" text-anchor="end" fill="#eef6ff">2.00</text>
+<text x="301" y="418" font-size="21" text-anchor="start" fill="#55e1c2">FUSE</text>
+<rect x="390" y="403" width="396" height="14" rx="4" fill="#1d3b53"/>
+<rect x="390" y="403" width="139.02" height="14" rx="4" fill="url(#fuse)"/>
+<text x="904" y="418" font-size="23" text-anchor="end" fill="#55e1c2">35,106</text>
+<text x="1051" y="418" font-size="22" text-anchor="end" fill="#eef6ff">1.216</text>
+<text x="1193" y="418" font-size="22" text-anchor="end" fill="#eef6ff">2.19</text>
+<rect x="40" y="447" width="1168" height="92" rx="6" fill="#10293e"/>
+<text x="82" y="501" font-size="25" text-anchor="middle" fill="#eef6ff">32</text>
+<text x="166" y="501" font-size="21" text-anchor="start" fill="#eef6ff">复读</text>
+<text x="301" y="480" font-size="21" text-anchor="start" fill="#81c6ff">SDK</text>
+<rect x="390" y="465" width="396" height="14" rx="4" fill="#1d3b53"/>
+<rect x="390" y="465" width="217.44" height="14" rx="4" fill="url(#sdk)"/>
+<text x="904" y="480" font-size="23" text-anchor="end" fill="#81c6ff">54,908</text>
+<text x="1051" y="480" font-size="22" text-anchor="end" fill="#eef6ff">1.024</text>
+<text x="1193" y="480" font-size="22" text-anchor="end" fill="#eef6ff">2.00</text>
+<text x="301" y="519" font-size="21" text-anchor="start" fill="#55e1c2">FUSE</text>
+<rect x="390" y="504" width="396" height="14" rx="4" fill="#1d3b53"/>
+<rect x="390" y="504" width="383.05" height="14" rx="4" fill="url(#fuse)"/>
+<text x="904" y="519" font-size="23" text-anchor="end" fill="#55e1c2">96,729</text>
+<text x="1051" y="519" font-size="22" text-anchor="end" fill="#eef6ff">0.448</text>
+<text x="1193" y="519" font-size="22" text-anchor="end" fill="#eef6ff">1.07</text>
+<text x="46" y="585" font-size="20" text-anchor="start" fill="#b2c8dc">65,536 个文件  ·  每批 8 个样本  ·  3 轮中位数  ·  P99 包含打开、读取和关闭</text>
+<text x="46" y="618" font-size="20" text-anchor="start" fill="#b2c8dc">横条刻度均为 0–100,000 文件/秒。复读可能命中 Linux 页缓存。</text>
+</svg>

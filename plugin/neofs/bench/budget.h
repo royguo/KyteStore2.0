@@ -3,12 +3,24 @@
 #include <arpa/inet.h>
 
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
 #include <string_view>
 
 #include "neofs/sdk/options.h"
 
 namespace neofs::sdk::bench {
+// Synchronous benchmark workers share one native client. A larger
+// load can deliberately exercise BUSY, so never clamp it or add retries.
+inline void WarnSdkConcurrency(const char* flag, uint32_t callers, uint32_t limit) {
+  if (callers > limit) {
+    std::fprintf(stderr,
+                 "NeoFS benchmark warning: --%s=%u exceeds SDK max_calls=%u. "
+                 "Concurrent calls may return BUSY. Lower --%s or adjust the SDK CPU budget.\n",
+                 flag, callers, limit, flag);
+  }
+}
+
 inline uint32_t EnvironmentNumber(const char* name, uint32_t fallback) {
   const char* raw = std::getenv(name);
   if (!raw) return fallback;

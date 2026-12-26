@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <utility>
 
+#include "adapters/posix/attributes.h"
 #include "adapters/posix/writers.h"
 #include "sdk/client_impl.h"
 
@@ -96,7 +97,11 @@ int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode ex
   const bool reader = expected && !pin && options.access == FileAccess::kReadOnly;
   auto mode = pin ? Client::OpenMode::WritePin : reader ? Client::OpenMode::MountRead : Client::OpenMode::Standard;
   auto status = client_.OpenAt(parent, name, handle_, options, mode, revision, info, fields);
-  if (!status.ok()) return Errno(status);
+  if (!status.ok()) {
+    if (!expected || !pin) return Errno(status);
+    return ResolvePinFailure(expected, Errno(status),
+                             [&](FileInfo& current) { return Errno(client_.Stat(parent, name, current)); });
+  }
   // A hard-link alias or an older descriptor may fault the newly
   // invalidated Linux pages. Drop mappings on all handles for this inode
   // before returning OPEN, without waiting for the next token heartbeat.
@@ -126,8 +131,12 @@ void File::Written() {
 int File::Lock(const AdvisoryLock& lock, AdvisoryLock* conflict) const {
   if (!conflict && lock.type != LockType::kUnlock) lock_attempted_ = true;
   auto apply = [&] { return Errno(client_.FileLock(handle_, lock, conflict)); };
-  if (writer_ && !conflict && lock.type != LockType::kUnlock) return writer_->AcquireLock(client_, apply);
-  return apply();
+  if (conflict || lock.type == LockType::kUnlock) return apply();
+  const int error = writer_ ? writer_->AcquireLock(client_, apply) : apply();
+  // A different holder may have published new extents since OPEN, even
+  // at the same file size. Fence all local aliases before refilling pages.
+  if (!error) client_.impl_->ops.Reopen(handle_.inode);
+  return error;
 }
 
 bool File::ReadOnly() const { return handle_.inode && (flags_ & O_ACCMODE) == O_RDONLY; }

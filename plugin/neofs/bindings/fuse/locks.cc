@@ -77,9 +77,12 @@ static void Flock(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi, int op) {
   mount.locks.Set(mount, req, id, fi->fh, lock, !(op & LOCK_NB));
 }
 
-int Locks::Try(Mount& mount, const Pending& request) {
+std::optional<int> Locks::Try(Mount& mount, const Pending& request) {
   // Deferred lock retries bypass the ordinary request dispatcher.
+  mount.metadata.Drain();
   mount.writes.Wait(request.inode);
+  const bool refresh = !mount.immutable && request.lock.type != LockType::kUnlock;
+  if (refresh && !mount.names.ReserveGrant()) return ENOLCK;
   auto file = mount.files.find(request.fh);
   if (file == mount.files.end()) return EBADF;
   auto& lock = request.lock;
@@ -92,13 +95,20 @@ int Locks::Try(Mount& mount, const Pending& request) {
   if ((added && error == EAGAIN) ||
       (!error && !lock.whole_file && lock.type == LockType::kUnlock && !lock.first && lock.last == INT64_MAX))
     records_.erase(key);
+  if (!error && refresh) {
+    mount.reads.WaitInode(request.inode);
+    if (auto it = mount.nodes.find(request.inode); it != mount.nodes.end()) it->second.Granted();
+    mount.names.ReplyGrant(request.req, request.inode);
+    return std::nullopt;
+  }
   return error == ENOSPC ? ENOLCK : error;
 }
 
 void Locks::Set(Mount& mount, fuse_req_t req, fuse_ino_t id, uint64_t fh, AdvisoryLock lock, bool wait) {
   Pending request{req, id, fh, lock, {}};
-  int error = Try(mount, request);
-  if (error != EAGAIN || !wait || lock.type == LockType::kUnlock) return (void)fuse_reply_err(req, error);
+  auto error = Try(mount, request);
+  if (!error) return;
+  if (*error != EAGAIN || !wait || lock.type == LockType::kUnlock) return (void)fuse_reply_err(req, *error);
   if (pending_.size() >= 1024) return (void)fuse_reply_err(req, ENOLCK);
   request.next = Clock::now() + 25ms;
   pending_.push_back(request);
@@ -122,7 +132,7 @@ int Locks::Wait(Mount& mount) {
   int budget = 4;
   auto next = Clock::now() + 25ms;
   for (auto it = pending_.begin(); it != pending_.end();) {
-    int error = EINTR;
+    std::optional<int> error = EINTR;
     if (!fuse_req_interrupted(it->req)) {
       if (it->next > Clock::now() || !budget) {
         next = std::min(next, it->next);
@@ -143,7 +153,7 @@ int Locks::Wait(Mount& mount) {
         continue;
       }
     }
-    fuse_reply_err(it->req, error);
+    if (error) fuse_reply_err(it->req, *error);
     it = pending_.erase(it);
   }
   return std::max<int>(0, std::chrono::ceil<std::chrono::milliseconds>(next - Clock::now()).count());

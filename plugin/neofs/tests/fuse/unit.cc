@@ -12,9 +12,11 @@
 
 extern "C" void* __wrap_fuse_req_userdata(fuse_req_t req) { return req; }
 static int last_reply = 0;
+static std::atomic<unsigned> replies{};
 extern "C" int __wrap_fuse_reply_err(fuse_req_t, int error) {
   CHECK(!last_reply);
   last_reply = error;
+  ++replies;
   return 0;
 }
 
@@ -215,6 +217,70 @@ static void DelayedRetirement() {
   mount.names.Stop();
 }
 
+// An invalidation may wait for a kernel page held by an in-flight FUSE
+// read. The dispatcher must still be able to run while the lock reply waits.
+static void LockRefresh() {
+  for (int status : {0, -EIO, -ENOENT}) {
+    struct Kernel {
+      std::latch started{1}, release{1};
+      int status;
+    } kernel;
+    kernel.status = status;
+    LookupCache cache(0);
+    CHECK(!cache.ReserveGrant());
+    cache.Attach(
+        reinterpret_cast<fuse_session*>(&kernel), [](fuse_session*, fuse_ino_t, const char*, size_t) { return 0; },
+        [](fuse_session* se, fuse_ino_t id, off_t offset, off_t length) {
+          auto& k = *reinterpret_cast<Kernel*>(se);
+          CHECK(id == 42 && !offset && !length);
+          k.started.count_down();
+          k.release.wait();
+          return k.status;
+        });
+    const auto before = replies.load();
+    CHECK(cache.ReserveGrant());
+    CHECK(cache.ReserveGrant());  // No reply for a denied lock.
+    cache.ReplyGrant(reinterpret_cast<fuse_req_t>(&kernel), 42);
+    kernel.started.wait();
+    CHECK(replies == before);
+    // A stalled kernel must stop new grants before the NM can accept them.
+    // Even a saturated queue must keep the outstanding reply alive.
+    auto queued = cache.Retire(1, "old");
+    for (int i = 1; i < 1024; ++i) CHECK(cache.Retire(1, "old")->result == EINPROGRESS);
+    CHECK(!cache.ReserveGrant() && cache.Retire(1, "full")->result == EAGAIN);
+    kernel.release.count_down();
+    cache.Stop();
+    CHECK(!cache.ReserveGrant());
+    CHECK(queued->result == 0 || queued->result == EINTR);
+    CHECK(replies == before + 1 && std::exchange(last_reply, 0) == (status ? EIO : 0));
+  }
+}
+
+static void LockedEntry() {
+  sdk::Client client;
+  Mount m(client);
+  FileInfo file{"shared", 65536, false, 2, 1};
+  m.Remember(file, 1, {}, {});
+  auto& node = m.nodes.at(file.inode);
+  node.binding = Node::Binding::Cached;
+  node.Granted();
+  CHECK(node.locks == Node::LockAccess::Revalidate && !node.Matches(file));
+  m.Remember(file, 1, {}, {});
+  CHECK(node.locks == Node::LockAccess::Revalidate);
+  node.LookedUp();
+  node.Granted();
+  CHECK(node.locks == Node::LockAccess::Uncached);
+  file.name = "renamed";
+  m.Remember(file, 1, {}, {});
+  CHECK(node.NeedsLookup() && node.locks == Node::LockAccess::Uncached);
+  m.Forget(file.inode, 3);
+  m.Remember(file, 1, {}, {});
+  auto& fresh = m.nodes.at(file.inode);
+  CHECK(fresh.locks == Node::LockAccess::None);
+  fresh.Granted();
+  CHECK(fresh.locks == Node::LockAccess::Uncached);
+}
+
 static void DirectoryReferences() {
   sdk::Client client;
   Mount mount(client);
@@ -403,6 +469,8 @@ int main() {
   neofs::mount::MountedWriters();
   neofs::mount::ReboundLookup();
   neofs::mount::DelayedRetirement();
+  neofs::mount::LockRefresh();
+  neofs::mount::LockedEntry();
   neofs::mount::DirectoryReferences();
   neofs::mount::PositionedWrites();
   neofs::mount::BoundedReplies();

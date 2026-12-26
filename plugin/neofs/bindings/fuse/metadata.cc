@@ -60,7 +60,8 @@ class StatRequest final : public MetadataRequest {
         // Keep path traversal authoritative for directories, symlinks and
         // hard links. Only a unique, idle regular file can skip a LOOKUP.
         if (info_.directory) entry.attr_timeout = ttl;
-        if (ttl > 0 && LookupCache::Eligible(entry.attr) && !node.readers && !mount.writers.Contains(info_.inode) &&
+        if (ttl > 0 && node.locks == Node::LockAccess::None && LookupCache::Eligible(entry.attr) && !node.readers &&
+            !mount.writers.Contains(info_.inode) &&
             (node.binding == Node::Binding::Fresh || node.binding == Node::Binding::Cached)) {
           entry.attr_timeout = entry.entry_timeout = ttl;
           node.binding = Node::Binding::Cached;
@@ -71,6 +72,9 @@ class StatRequest final : public MetadataRequest {
         // An interrupted reply may leave an earlier dentry and EOF live.
         node.DataChanged();
         mount.Forget(info_.inode, 1);
+      } else {
+        // Only a delivered zero-TTL LOOKUP retires the old cached EOF.
+        node.LookedUp();
       }
       return;
     }
@@ -85,7 +89,7 @@ class StatRequest final : public MetadataRequest {
     auto ttl = mount.MetadataTTL();
     if (auto it = mount.nodes.find(inode); it != mount.nodes.end()) {
       it->second.published_size = info_.size;
-      if (mount.names.Enabled() && !file_ && inode != FUSE_ROOT_ID &&
+      if (mount.names.Enabled() && it->second.locks == Node::LockAccess::None && !file_ && inode != FUSE_ROOT_ID &&
           (info_.directory || (LookupCache::Eligible(attr) && !it->second.readers && !mount.writers.Contains(inode))))
         ttl = mount.names.Remaining(started_, LookupCache::Clock::now());
     }
@@ -152,7 +156,7 @@ class OpenRequest final : public MetadataRequest {
     auto& mount = State(req);
     // Request size and identity in the reader grant, including for the
     // first open. A remote close may race the original LOOKUP.
-    check_ = mount.names.Enabled() && (fi.flags & O_ACCMODE) == O_RDONLY;
+    check_ = mount.names.Enabled() && node.locks != Node::LockAccess::Uncached && (fi.flags & O_ACCMODE) == O_RDONLY;
     fi_.fh = mount.next_handle++;
     validate_ = !mount.immutable && (fi.flags & O_ACCMODE) == O_RDONLY;
     file_ = mount.files.extract(mount.files.try_emplace(fi_.fh, mount.client, &mount.writers).first);
@@ -242,7 +246,8 @@ static void Open(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
     // A write pin has no projected size. Validate a possibly cached EOF
     // before read/write or append. O_TRUNC checks identity in Acquire
     // before the truncate and sets the kernel EOF to zero itself.
-    if (current.binding == Node::Binding::Cached && !(fi->flags & O_TRUNC)) {
+    if (current.binding == Node::Binding::Cached && current.locks != Node::LockAccess::Uncached &&
+        !(fi->flags & O_TRUNC)) {
       FileInfo info;
       auto status = mount.client.Stat(current.parent, current.name, info);
       if (!status.ok() && Errno(status) != ENOENT) return (void)fuse_reply_err(req, Errno(status));
