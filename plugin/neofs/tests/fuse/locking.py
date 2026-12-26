@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
+import mmap
 import os
 from pathlib import Path
 import signal
@@ -75,7 +76,87 @@ def check_interrupted_wait(lock, path: Path, other: Path):
             lock(recovered, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def check_locked_alias(left, right, lock):
+    # The grant protects the open inode, even after its name is rebound.
+    # A warm mapping and a normal read must both see the previous holder's bytes.
+    path, alias = left / "original", right / "alias"
+    data = b"x" * 8193
+    path.write_bytes(data)
+    os.link(path, left / alias.name)
+    with path.open("r+b", buffering=0) as writer, alias.open("rb", buffering=0) as reader:
+        with mmap.mmap(reader.fileno(), 0, access=mmap.ACCESS_READ) as view:
+            assert view[:] == data
+            for step in range(4):
+                if step == 1:
+                    stage = left / "replacement"
+                    stage.write_bytes(b"new")
+                    stage.replace(left / alias.name)
+                if step == 2:
+                    path.unlink()
+                lock(writer, fcntl.LOCK_EX)
+                data = bytes([65 + step]) * len(data)
+                assert os.pwrite(writer.fileno(), data, 0) == len(data)
+                lock(writer, fcntl.LOCK_UN)
+                lock(reader, fcntl.LOCK_SH)
+                assert view[:] == data
+                assert os.pread(reader.fileno(), len(data) + 1, 0) == data
+                lock(reader, fcntl.LOCK_UN)
+                if step:
+                    assert alias.read_bytes() == b"new"
+    alias.unlink()
+
+
+def check_lock_publication(left, right):
+    # Model a FileStore participant which opens before the preceding writer
+    # publishes. Neither reopening nor an intervening stat may mask a stale EOF.
+    path = left / "rendezvous"
+    for lock in (fcntl.flock, fcntl.lockf):
+        check_locked_alias(left, right, lock)
+        for mode, grant in (("rb", fcntl.LOCK_SH), ("r+b", fcntl.LOCK_EX)):
+            for size in (18, 8193):
+                expected = b"a" * size
+                path.write_bytes(expected)
+                with path.open("r+b", buffering=0) as first, (right / path.name).open(mode, buffering=0) as second:
+                    a, b = first.fileno(), second.fileno()
+                    assert os.pread(b, size, 0) == expected
+                    for offset in (0, size):
+                        lock(a, fcntl.LOCK_EX)
+                        data = bytes([65 + bool(offset)]) * size
+                        assert os.pwrite(a, data, offset) == size
+                        lock(a, fcntl.LOCK_UN)
+                        expected = expected[:offset] + data
+                        lock(b, grant)
+                        assert os.lseek(b, 0, os.SEEK_END) == len(expected)
+                        assert os.pread(b, len(expected) + 1, 0) == expected
+                        lock(b, fcntl.LOCK_UN)
+                path.unlink()
+
+    # Appending two writes under one lock is how a rendezvous record is
+    # published. Each participant must find the prior holder's exact EOF.
+    path.touch()
+
+    def participant(root, rank):
+        for seq in range(12):
+            with (root / path.name).open("r+b", buffering=0) as fd:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                fd.seek(0, os.SEEK_END)
+                assert fd.write(struct.pack("<I", rank)) == 4
+                assert fd.write(struct.pack("<I", seq)) == 4
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+    roots = (left, right, left, right)
+    with ThreadPoolExecutor(max_workers=len(roots)) as pool:
+        futures = [pool.submit(participant, root, rank) for rank, root in enumerate(roots)]
+        for future in futures:
+            future.result()
+    records = sorted(struct.iter_unpack("<II", path.read_bytes()))
+    assert records == [(rank, seq) for rank in range(len(roots)) for seq in range(12)], records
+    path.unlink()
+    print("TEST cross-mount lock acquisition refreshes EOF, mapped aliases and all 48 records PASS", flush=True)
+
+
 def check_locks(left: Path, right: Path):
+    check_lock_publication(left, right)
     path = left / "interlock"
     path.touch()
     other = right / path.name

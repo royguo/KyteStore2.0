@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <deque>
+#include <optional>
 #include <set>
 
 #include "neofs/sdk/advisory_lock.h"
@@ -28,7 +29,8 @@ class Locks {
     sdk::AdvisoryLock lock;  // Requested mode and byte interval.
     Clock::time_point next;  // Local retry time. No polling while idle.
   };
-  int Try(Mount& mount, const Pending& request);
+  // An empty result transfers the reply to the kernel cache notifier.
+  std::optional<int> Try(Mount& mount, const Pending& request);
   int Wait(Mount& mount);
   std::deque<Pending> pending_;  // Bounded in-flight blocking calls, independent of advisory lock storage.
   std::set<std::pair<fuse_ino_t, uint64_t>> records_;  // Process keys that need a POSIX unlock on close.

@@ -42,6 +42,7 @@ void Mount::Remember(const FileInfo& info, Inode parent, const DirectoryHandle& 
     }
     next.lookups += it->second.lookups;
     next.pages = it->second.pages;
+    next.locks = prev.locks;
     next.readers = it->second.readers;
     it->second = std::move(next);
   }

@@ -34,7 +34,19 @@ struct Node {
   // LOOKUP of the new name completed in the meantime.
   enum class Binding { Fresh, Cached, Rebound, Retry };
   Binding binding = Binding::Fresh;  // Dispatcher only.
-  LookupCache::Ticket retiring{};    // Only present while changing a previously cached name.
+  // A shared lock file may grow between every LOOKUP and OPEN. Retire
+  // positive TTLs for its remaining kernel lifetime. Keep the alias
+  // barrier above separate: a stale name must still fail an identity check.
+  enum class LockAccess { None, Revalidate, Uncached };
+  LockAccess locks = LockAccess::None;
+  void Granted() {
+    DataChanged();
+    if (locks == LockAccess::None) locks = binding == Binding::Cached ? LockAccess::Revalidate : LockAccess::Uncached;
+  }
+  void LookedUp() {
+    if (locks == LockAccess::Revalidate) locks = LockAccess::Uncached;
+  }
+  LookupCache::Ticket retiring{};  // Only present while changing a previously cached name.
   bool NeedsLookup() {
     if (binding != Binding::Rebound && binding != Binding::Retry) return false;
     binding = Binding::Retry;

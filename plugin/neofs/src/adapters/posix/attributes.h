@@ -8,6 +8,17 @@
 #include "neofs/sdk/types.h"
 
 namespace neofs::sdk::posix {
+// A cached regular file can become a directory or symlink before OPEN.
+// Only a rejected write pin can request a fresh path walk. A later failure
+// of the truncation itself must never cause a second mutation.
+inline int ResolvePinFailure(Inode expected, int error, auto stat) {
+  if (error != EINVAL && error != EOPNOTSUPP && error != EISDIR) return error;
+  FileInfo current;
+  int result = stat(current);
+  if (result == ENOENT || (!result && current.inode != expected)) return ESTALE;
+  return result ? result : error;
+}
+
 // Linux can send GETATTR without fh even for fstat. Never report a
 // replacement's attributes. Only search open descriptions on a stale name.
 inline int ResolveAttributes(Inode id, int error, FileInfo& out, const auto& files) {
