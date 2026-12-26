@@ -24,4 +24,10 @@ if(BUILD_TESTING)
   set_tests_properties(neofs_training_empty_epoch neofs_training_too_many
                        neofs_training_no_mount neofs_training_invalid_size neofs_training_idle_worker
                        PROPERTIES WILL_FAIL TRUE)
+  add_test(NAME neofs_training_native_budget COMMAND neofs_training ${check} --engine=all
+    --mount-target=/not-mounted --workers=32)
+  set_tests_properties(neofs_training_native_budget PROPERTIES PASS_REGULAR_EXPRESSION "--workers=32 exceeds SDK max_calls=16")
+  add_test(NAME neofs_training_mount_budget COMMAND neofs_training ${check} --engine=fuse
+    --mount-target=/not-mounted --workers=32)
+  set_tests_properties(neofs_training_mount_budget PROPERTIES FAIL_REGULAR_EXPRESSION "exceeds SDK max_calls")
 endif()

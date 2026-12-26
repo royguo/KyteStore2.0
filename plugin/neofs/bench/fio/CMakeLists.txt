@@ -19,4 +19,10 @@ if(BUILD_TESTING)
   add_test(NAME neofs_fio_reject_size COMMAND neofs_fio ${check} --bs=0)
   set_tests_properties(neofs_fio_missing_mount neofs_fio_reject_size neofs_fio_writer_read
     neofs_fio_writer_mount neofs_fio_writer_invalid PROPERTIES WILL_FAIL TRUE)
+  add_test(NAME neofs_fio_native_budget COMMAND neofs_fio ${check} --engine=all
+    --mount-target=/not-mounted --jobs=32)
+  set_tests_properties(neofs_fio_native_budget PROPERTIES PASS_REGULAR_EXPRESSION "--jobs=32 exceeds SDK max_calls=16")
+  add_test(NAME neofs_fio_mount_budget COMMAND neofs_fio ${check} --engine=fuse
+    --mount-target=/not-mounted --jobs=32)
+  set_tests_properties(neofs_fio_mount_budget PROPERTIES FAIL_REGULAR_EXPRESSION "exceeds SDK max_calls")
 endif()

@@ -12,6 +12,7 @@
 #include <system_error>
 #include <thread>
 
+#include "../budget.h"
 #include "registration.h"
 #include "workload.h"
 
@@ -336,6 +337,7 @@ static int Main(std::vector<std::string_view> args) {
     if (auto error = r.Resolve({}, std::move(flags)); !error.empty()) throw std::invalid_argument(error);
     if (auto error = w.Validate(); !error.empty()) throw std::invalid_argument(error);
     Check(SizeResources(options, AvailableResources(), false, plan), "resource plan");
+    if (w.engine != "fuse") sdk::bench::WarnSdkConcurrency("workers", w.workers, plan.max_calls);
   }
   if (action != cfg::Action::Run) {
     std::cout << cfg::Report(action, r.Rows());
